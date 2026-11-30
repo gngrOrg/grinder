@@ -976,6 +976,7 @@ class GrinderTest extends AnyFunSpec with Matchers {
         output should include("--hrefFilter")
         output should include("--nameFilter")
         output should include("--failureScale")
+        output should include("--queue-size")
         output should include("--quitOnRegress")
         output should include("--quitOnChange")
       }
@@ -991,6 +992,7 @@ class GrinderTest extends AnyFunSpec with Matchers {
         compareOut should include("Usage: compare")
         compareOut should include("--hrefFilter")
         compareOut should include("--failureScale")
+        compareOut should include("--queue-size")
         compareOut should include("--quitOnRegress")
 
         val checkChangeOut = captureStdout(Boot.checkChange(args))
@@ -1005,6 +1007,413 @@ class GrinderTest extends AnyFunSpec with Matchers {
 
         val checkBaseOut = captureStdout(CheckBaseLine.check(args))
         checkBaseOut should include("Usage: checkBase")
+      }
+    }
+  }
+
+  describe("Concurrent Compare Pipeline") {
+    import java.awt.image.BufferedImage
+    import java.io.{ByteArrayOutputStream, PrintStream, StringReader}
+    import java.net.URLEncoder
+    import java.nio.file.{Files, Path, StandardCopyOption}
+    import java.util.Collections
+    import java.util.concurrent.{CountDownLatch, TimeUnit}
+    import javax.imageio.ImageIO
+    import org.openqa.selenium.{By, Cookie, Dimension, OutputType, Point, TakesScreenshot, WebDriver, WebElement}
+    import org.openqa.selenium.logging.Logs
+    import scala.jdk.CollectionConverters._
+
+    def makePngBytes(argb: Int): Array[Byte] = {
+      val img = new BufferedImage(8, 8, BufferedImage.TYPE_INT_ARGB)
+      for (y <- 0 until 8; x <- 0 until 8) {
+        img.setRGB(x, y, argb)
+      }
+      val baos = new ByteArrayOutputStream()
+      ImageIO.write(img, "png", baos)
+      baos.toByteArray
+    }
+
+    def createStubDriver(
+      onNavigate: String => Unit = _ => (),
+      onScreenshot: String => Array[Byte] = _ => makePngBytes(0xff00ff00)
+    ): WebDriver & TakesScreenshot = {
+      new WebDriver with TakesScreenshot {
+        @volatile private var currentUrl: String = ""
+
+        private val stubWindow = new WebDriver.Window {
+          def getPosition(): Point = new Point(0, 0)
+          def getSize(): Dimension = new Dimension(800, 800)
+          def maximize(): Unit = ()
+          def fullscreen(): Unit = ()
+          def setPosition(p: Point): Unit = ()
+          def setSize(d: Dimension): Unit = ()
+        }
+        private val stubTimeouts = new WebDriver.Timeouts {
+          def implicitlyWait(time: Long, unit: TimeUnit): WebDriver.Timeouts = this
+          def pageLoadTimeout(time: Long, unit: TimeUnit): WebDriver.Timeouts = this
+          def setScriptTimeout(time: Long, unit: TimeUnit): WebDriver.Timeouts = this
+        }
+        private val stubOptions = new WebDriver.Options {
+          def addCookie(c: Cookie): Unit = ()
+          def deleteAllCookies(): Unit = ()
+          def deleteCookie(c: Cookie): Unit = ()
+          def deleteCookieNamed(n: String): Unit = ()
+          def getCookieNamed(n: String): Cookie = null
+          def getCookies(): java.util.Set[Cookie] = Collections.emptySet()
+          def ime(): WebDriver.ImeHandler = null
+          def logs(): Logs = null
+          def timeouts(): WebDriver.Timeouts = stubTimeouts
+          def window(): WebDriver.Window = stubWindow
+        }
+        private val stubNavigation = new WebDriver.Navigation {
+          def back(): Unit = ()
+          def forward(): Unit = ()
+          def refresh(): Unit = ()
+          def to(url: java.net.URL): Unit = to(url.toExternalForm)
+          def to(url: String): Unit = {
+            currentUrl = url
+            onNavigate(url)
+          }
+        }
+        def close(): Unit = ()
+        def findElement(by: By): WebElement = null
+        def findElements(by: By): java.util.List[WebElement] = Collections.emptyList()
+        def get(url: String): Unit = ()
+        def getCurrentUrl(): String = currentUrl
+        def getPageSource(): String = ""
+        def getTitle(): String = ""
+        def getWindowHandle(): String = ""
+        def getWindowHandles(): java.util.Set[String] = Collections.emptySet()
+        def manage(): WebDriver.Options = stubOptions
+        def navigate(): WebDriver.Navigation = stubNavigation
+        def quit(): Unit = ()
+        def switchTo(): WebDriver.TargetLocator = null
+        def getScreenshotAs[T](ot: OutputType[T]): T = ot.convertFromPngBytes(onScreenshot(currentUrl))
+      }
+    }
+
+    def withTestEnv(testPairs: Seq[(String, String)])(body: (Path, File) => Unit): Unit = {
+      val tempReportDir = Files.createTempDirectory("grinder-concurrent-test")
+      val dataDir = new File(s"${Boot.UserDir}/data")
+      val testCasesFile = new File(dataDir, "test-cases.xml")
+      val resultsJsonFile = new File(dataDir, "results.json")
+      val pauseFile = new File(Pause.pauseFileLocation)
+
+      val testCasesBackup: Option[Path] = Option.when(testCasesFile.exists()) {
+        val backup = Files.createTempFile("grinder-testcases-backup", ".xml")
+        Files.copy(testCasesFile.toPath, backup, StandardCopyOption.REPLACE_EXISTING)
+        backup
+      }
+      val resultsBackup: Option[Path] = Option.when(resultsJsonFile.exists()) {
+        val backup = Files.createTempFile("grinder-results-backup", ".json")
+        Files.copy(resultsJsonFile.toPath, backup, StandardCopyOption.REPLACE_EXISTING)
+        backup
+      }
+      val pauseBackup: Option[Path] = Option.when(pauseFile.exists()) {
+        val backup = Files.createTempFile("grinder-pause-backup", ".tmp")
+        Files.move(pauseFile.toPath, backup, StandardCopyOption.REPLACE_EXISTING)
+        backup
+      }
+
+      try {
+        dataDir.mkdirs()
+        val xml =
+          <tests>
+            {testPairs.map { case (testHref, refHref) =>
+              <test id={testHref}>
+                <test-title>{testHref}</test-title>
+                <test-href>{testHref}</test-href>
+                <reference-value>=</reference-value>
+                <reference-href>{refHref}</reference-href>
+              </test>
+            }}
+          </tests>
+        scala.xml.XML.save(testCasesFile.getAbsolutePath, xml, enc = "utf-8")
+        GrinderUtil.clearRefCache()
+        body(tempReportDir, pauseFile)
+      } finally {
+        GrinderUtil.clearRefCache()
+        pauseFile.delete()
+        pauseBackup.foreach { backup =>
+          Files.move(backup, pauseFile.toPath, StandardCopyOption.REPLACE_EXISTING)
+        }
+        testCasesBackup match {
+          case Some(backup) => Files.move(backup, testCasesFile.toPath, StandardCopyOption.REPLACE_EXISTING)
+          case None => testCasesFile.delete()
+        }
+        resultsBackup match {
+          case Some(backup) => Files.move(backup, resultsJsonFile.toPath, StandardCopyOption.REPLACE_EXISTING)
+          case None => resultsJsonFile.delete()
+        }
+        better.files.File(tempReportDir).delete()
+      }
+    }
+
+    it("should parse --queue-size with default 4, no alias, and validate positive integers") {
+      new Grinder(Seq("gngr", "test-key"), Map.empty).queueSize should be(4)
+      new Grinder(Seq("gngr", "test-key"), Map("queue-size" -> "12")).queueSize should be(12)
+      new Grinder(Seq("gngr", "test-key"), Map("queue-size" -> " 7 ")).queueSize should be(7)
+      new Grinder(Seq("gngr", "test-key"), Map("queueSize" -> "10")).queueSize should be(4)
+
+      Seq("", "   ", "0", "-3", "abc").foreach { invalid =>
+        val ex = intercept[InvalidConfigurationException] {
+          new Grinder(Seq("gngr", "test-key"), Map("queue-size" -> invalid))
+        }
+        ex.getMessage should include("--queue-size")
+      }
+    }
+
+    it("should enforce bounded queue capacity and FIFO ordering in CompareCoordinator") {
+      val coordinator = new CompareCoordinator[Int](capacity = 2)
+      val allowConsumerStart = new CountDownLatch(1)
+      val producerDone = new CountDownLatch(1)
+      val enqueuedThree = new CountDownLatch(1)
+      @volatile var consumed = Seq.empty[Int]
+
+      val consumer = new Thread(() => {
+        allowConsumerStart.await(5, TimeUnit.SECONDS)
+        var continue = true
+        while (continue) {
+          coordinator.dequeueOrPause(() => false) match {
+            case Some(v) => consumed = consumed :+ v
+            case None => continue = false
+          }
+        }
+        coordinator.markComparatorDone()
+      })
+      val producer = new Thread(() => {
+        coordinator.enqueue(1) should be(true)
+        coordinator.enqueue(2) should be(true)
+        coordinator.enqueue(3) should be(true)
+        enqueuedThree.countDown()
+        coordinator.markFetcherDone()
+        producerDone.countDown()
+      })
+
+      consumer.start()
+      producer.start()
+
+      val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+      while (coordinator.currentQueueSize < 2 && System.nanoTime() < deadline) {
+        Thread.sleep(10)
+      }
+      coordinator.currentQueueSize should be(2)
+      enqueuedThree.await(150, TimeUnit.MILLISECONDS) should be(false)
+
+      allowConsumerStart.countDown()
+      enqueuedThree.await(5, TimeUnit.SECONDS) should be(true)
+      producerDone.await(5, TimeUnit.SECONDS) should be(true)
+      consumer.join(5000)
+      producer.join(5000)
+      consumed should be(Seq(1, 2, 3))
+    }
+
+    it("should offload PNG disk writes to comparator and handle shared references") {
+      val pairs = Seq(
+        ("t1.xht", "shared-ref.xht"),
+        ("t2.xht", "shared-ref.xht"),
+        ("t3.xht", "shared-ref.xht")
+      )
+      withTestEnv(pairs) { (tempReportDir, _) =>
+        val greenBytes = makePngBytes(0xff00ff00)
+        @volatile var screenshotThreads = Set.empty[String]
+        @volatile var refFetchCount = 0
+        @volatile var filesExistedOnFetcher = false
+
+        var grinderRef: Grinder = null
+        val stubDriver = createStubDriver(
+          onNavigate = url => {
+            if (url.endsWith("/shared-ref.xht")) {
+              refFetchCount += 1
+            }
+          },
+          onScreenshot = url => {
+            screenshotThreads += Thread.currentThread().getName
+            val href = url.substring(url.lastIndexOf('/') + 1)
+            val pngPath = grinderRef.reportRunPaths.screenshotsDir.resolve(URLEncoder.encode(href, "UTF-8") + ".png")
+            if (Files.exists(pngPath)) {
+              filesExistedOnFetcher = true
+            }
+            greenBytes
+          }
+        )
+
+        grinderRef = new Grinder(
+          Seq("gngr", "test-key"),
+          Map("reportDir" -> tempReportDir.toString, "queue-size" -> "2")
+        ) {
+          override lazy val driver: WebDriver & TakesScreenshot = stubDriver
+        }
+
+        grinderRef.run()
+
+        screenshotThreads should be(Set("grinder-fetcher"))
+        filesExistedOnFetcher should be(false)
+        refFetchCount should be(1)
+
+        val shotsDir = grinderRef.reportRunPaths.screenshotsDir
+        Seq("t1.xht", "t2.xht", "t3.xht", "shared-ref.xht").foreach { href =>
+          val p = shotsDir.resolve(URLEncoder.encode(href, "UTF-8") + ".png")
+          Files.exists(p) should be(true)
+        }
+
+        val results = ResultParser.getResults(grinderRef.reportRunPaths.runDir)
+        results.length should be(3)
+        results.forall(_.pass) should be(true)
+      }
+    }
+
+    it("should print Pausing..., drain queued comparisons, pause, and resume on c") {
+      val pairs = Seq(
+        ("p1.xht", "p1-ref.xht"),
+        ("p2.xht", "p2-ref.xht"),
+        ("p3.xht", "p3-ref.xht"),
+        ("p4.xht", "p4-ref.xht")
+      )
+      withTestEnv(pairs) { (tempReportDir, pauseFile) =>
+        val greenBytes = makePngBytes(0xff00ff00)
+        @volatile var testPageFetches = 0
+
+        val stubDriver = createStubDriver(
+          onNavigate = url => {
+            if (!url.endsWith("-ref.xht")) {
+              testPageFetches += 1
+              if (testPageFetches == 2 && !pauseFile.exists()) {
+                pauseFile.createNewFile()
+              }
+            } else if (testPageFetches == 2) {
+              Thread.sleep(60)
+            }
+          },
+          onScreenshot = _ => greenBytes
+        )
+
+        val grinder = new Grinder(
+          Seq("gngr", "test-key"),
+          Map("reportDir" -> tempReportDir.toString, "queue-size" -> "2")
+        ) {
+          override lazy val driver: WebDriver & TakesScreenshot = stubDriver
+        }
+
+        val outBytes = new ByteArrayOutputStream()
+        val outStream = new PrintStream(outBytes, true, "UTF-8")
+        val threadsBefore = Thread.getAllStackTraces().keySet().asScala.toSet
+
+        try {
+          scala.Console.withOut(outStream) {
+            scala.Console.withIn(new StringReader("c\n")) {
+              grinder.run()
+            }
+          }
+        } finally {
+          outStream.close()
+        }
+
+        val output = outBytes.toString("UTF-8")
+        val pausingIdx = output.indexOf("Pausing...")
+        val pausedIdx = output.indexOf("Paused, stats written")
+        val continuingIdx = output.indexOf("Continuing")
+        pausingIdx should be >= 0
+        pausedIdx should be > pausingIdx
+        continuingIdx should be > pausedIdx
+        output.substring(pausingIdx, pausedIdx) should include("Passes      : 2")
+
+        val results = ResultParser.getResults(grinder.reportRunPaths.runDir)
+        results.length should be(4)
+        results.forall(_.pass) should be(true)
+
+        val liveNonDaemonSpawned = (Thread.getAllStackTraces().keySet().asScala.toSet -- threadsBefore).filter { t =>
+          t.isAlive && !t.isDaemon
+        }
+        liveNonDaemonSpawned should be(empty)
+      }
+    }
+
+    it("should stop promptly on --quitOnRegress even when bounded queue fills") {
+      val pairs = Seq(
+        ("r1.xht", "r1-ref.xht"),
+        ("r2.xht", "r2-ref.xht"),
+        ("r3.xht", "r3-ref.xht"),
+        ("r4.xht", "r4-ref.xht")
+      )
+      withTestEnv(pairs) { (tempReportDir, _) =>
+        val baseDir = tempReportDir.resolve("baseline")
+        Files.createDirectories(baseDir)
+        val baseJson =
+          """{
+            |  "css21-reftests": {
+            |    "results": [
+            |      {"id": "r1.xht", "pass": true},
+            |      {"id": "r2.xht", "pass": true},
+            |      {"id": "r3.xht", "pass": true},
+            |      {"id": "r4.xht", "pass": true}
+            |    ]
+            |  }
+            |}""".stripMargin
+        Files.writeString(baseDir.resolve("results.json"), baseJson)
+
+        val redBytes = makePngBytes(0xffff0000)
+        val greenBytes = makePngBytes(0xff00ff00)
+        val stubDriver = createStubDriver(
+          onScreenshot = url => if (url.endsWith("-ref.xht")) greenBytes else redBytes
+        )
+
+        val grinder = new Grinder(
+          Seq("gngr", "test-key"),
+          Map(
+            "reportDir" -> tempReportDir.toString,
+            "baseLine" -> baseDir.toString,
+            "queue-size" -> "1",
+            "quitOnRegress" -> ""
+          )
+        ) {
+          override lazy val driver: WebDriver & TakesScreenshot = stubDriver
+        }
+
+        val threadsBefore = Thread.getAllStackTraces().keySet().asScala.toSet
+        intercept[QuitRequestedException] {
+          grinder.run()
+        }
+
+        val results = ResultParser.getResults(grinder.reportRunPaths.runDir)
+        results should not be empty
+        results.length should be < 4
+        results.exists(!_.pass) should be(true)
+
+        val liveNonDaemonSpawned = (Thread.getAllStackTraces().keySet().asScala.toSet -- threadsBefore).filter { t =>
+          t.isAlive && !t.isDaemon
+        }
+        liveNonDaemonSpawned should be(empty)
+      }
+    }
+
+    it("should propagate worker exceptions cleanly without leaking threads") {
+      val pairs = Seq(
+        ("e1.xht", "e1-ref.xht"),
+        ("e2.xht", "e2-ref.xht")
+      )
+      withTestEnv(pairs) { (tempReportDir, _) =>
+        val stubDriver = createStubDriver(
+          onNavigate = _ => throw new RuntimeException("boom")
+        )
+
+        val grinder = new Grinder(
+          Seq("gngr", "test-key"),
+          Map("reportDir" -> tempReportDir.toString, "queue-size" -> "2")
+        ) {
+          override lazy val driver: WebDriver & TakesScreenshot = stubDriver
+        }
+
+        val threadsBefore = Thread.getAllStackTraces().keySet().asScala.toSet
+        val ex = intercept[RuntimeException] {
+          grinder.run()
+        }
+        ex.getMessage should be("boom")
+
+        val liveNonDaemonSpawned = (Thread.getAllStackTraces().keySet().asScala.toSet -- threadsBefore).filter { t =>
+          t.isAlive && !t.isDaemon
+        }
+        liveNonDaemonSpawned should be(empty)
       }
     }
   }

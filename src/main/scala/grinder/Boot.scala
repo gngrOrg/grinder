@@ -14,7 +14,7 @@ object Boot {
   def printHelp(): Unit = {
     println("Please provide a command:")
     println("  prepare [inputDir] [--inputDir=<path>|--input-dir=<path>]")
-    println("  compare <browserName> [key] [--key=<key>] [--profileDir=<path>|--profile=<name>] [--reportDir=<path>|--report-dir=<path>] [--baseLine=<path>] [--hrefFilter=<substring>] [--failureScale=<number>] [--quitOnRegress]")
+    println("  compare <browserName> [key] [--key=<key>] [--profileDir=<path>|--profile=<name>] [--reportDir=<path>|--report-dir=<path>] [--baseLine=<path>] [--hrefFilter=<substring>] [--failureScale=<number>] [--queue-size=<n>] [--quitOnRegress]")
     println("  checkChange <browserName> [key] [--key=<key>] [--profileDir=<path>|--profile=<name>] [--reportDir=<path>|--report-dir=<path>] [--nameFilter=<substring>] [--failureScale=<number>] [--quitOnChange]")
     println("  checkBase <newDir> <baseDir>")
     println("  updateBase <newDir> <baseDir> [--yes|--all]")
@@ -41,6 +41,7 @@ object Boot {
     println("  --baseLine=<path>         Baseline run directory to compare against")
     println("  --hrefFilter=<substring>  Only run tests whose href contains <substring>")
     println("  --failureScale=<number>   Scale factor (default: 1.0) for pixel-difference failure threshold")
+    println("  --queue-size=<n>          Max queued comparison tasks (default: 4)")
     println("  --quitOnRegress           Stop immediately when a regression against --baseLine is found")
   }
 

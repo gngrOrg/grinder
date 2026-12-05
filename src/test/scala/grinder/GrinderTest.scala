@@ -276,7 +276,7 @@ class GrinderTest extends AnyFunSpec with Matchers {
   }
 
   describe("GngrDriver") {
-    it("should close its socket cleanly when handshake fails") {
+    it("should close its socket cleanly without ACK when handshake fails") {
       import java.io.{BufferedReader, DataOutputStream, InputStreamReader}
       import java.net.{InetAddress, ServerSocket}
       import java.nio.file.Files
@@ -287,7 +287,6 @@ class GrinderTest extends AnyFunSpec with Matchers {
       server.setSoTimeout(5000)
 
       @volatile var handshakeLine: String = null
-      @volatile var ackLine: String = null
       @volatile var sawEofAfterClose = false
       @volatile var serverError: Option[Throwable] = None
 
@@ -301,7 +300,6 @@ class GrinderTest extends AnyFunSpec with Matchers {
             handshakeLine = reader.readLine()
             dos.writeInt(-1)
             dos.flush()
-            ackLine = reader.readLine()
             sawEofAfterClose = reader.readLine() == null
           } finally {
             client.close()
@@ -331,7 +329,6 @@ class GrinderTest extends AnyFunSpec with Matchers {
         serverThread.isAlive should be(false)
         serverError should be(None)
         handshakeLine should startWith("GRINDER ")
-        ackLine should be("ACK")
         sawEofAfterClose should be(true)
       } finally {
         server.close()
@@ -339,7 +336,7 @@ class GrinderTest extends AnyFunSpec with Matchers {
       }
     }
 
-    it("should throw WebDriverException and ACK cleanly when screenshot returns a non-positive size") {
+    it("should throw WebDriverException without ACK on non-positive screenshot size and ACK valid PNG") {
       import java.io.{BufferedReader, DataOutputStream, InputStreamReader}
       import java.net.{InetAddress, ServerSocket}
       import java.nio.file.Files
@@ -355,7 +352,7 @@ class GrinderTest extends AnyFunSpec with Matchers {
       val validBytes = Array[Byte](1, 2, 3, 4, 5)
       @volatile var controlError: Option[Throwable] = None
       @volatile var sessionError: Option[Throwable] = None
-      @volatile var sessionRequests: Seq[(String, String, Boolean)] = Seq.empty
+      @volatile var sessionRequests: Seq[(String, Option[String], Boolean)] = Seq.empty
 
       val controlThread = new Thread(() => {
         try {
@@ -398,9 +395,9 @@ class GrinderTest extends AnyFunSpec with Matchers {
               val cmd = reader.readLine()
               writeReply(dos)
               dos.flush()
-              val ack = reader.readLine()
-              val eof = reader.readLine() == null
-              sessionRequests = sessionRequests :+ (cmd, ack, eof)
+              val firstAfterReply = Option(reader.readLine())
+              val eof = if (firstAfterReply.isEmpty) true else reader.readLine() == null
+              sessionRequests = sessionRequests :+ (cmd, firstAfterReply, eof)
             } finally {
               client.close()
             }
@@ -442,9 +439,9 @@ class GrinderTest extends AnyFunSpec with Matchers {
         controlError should be(None)
         sessionError should be(None)
         sessionRequests should be(Seq(
-          ("SCREENSHOT", "ACK", true),
-          ("SCREENSHOT", "ACK", true),
-          ("SCREENSHOT", "ACK", true)
+          ("WIN 0 SCREENSHOT", None, true),
+          ("WIN 0 SCREENSHOT", None, true),
+          ("WIN 0 SCREENSHOT", Some(""), true)
         ))
       } finally {
         controlServer.close()
@@ -1091,6 +1088,7 @@ class GrinderTest extends AnyFunSpec with Matchers {
         output should include("--nameFilter")
         output should include("--failureScale")
         output should include("--queue-size")
+        output should include("--windows")
         output should include("--quitOnRegress")
         output should include("--quitOnChange")
       }
@@ -1107,12 +1105,15 @@ class GrinderTest extends AnyFunSpec with Matchers {
         compareOut should include("--hrefFilter")
         compareOut should include("--failureScale")
         compareOut should include("--queue-size")
+        compareOut should include("--windows")
         compareOut should include("--quitOnRegress")
 
         val checkChangeOut = captureStdout(Boot.checkChange(args))
         checkChangeOut should include("Usage: checkChange")
         checkChangeOut should include("--nameFilter")
         checkChangeOut should include("--failureScale")
+        checkChangeOut should include("--queue-size")
+        checkChangeOut should include("--windows")
         checkChangeOut should include("--quitOnChange")
 
         val benchmarkOut = captureStdout(Boot.benchmark(args))
@@ -1580,6 +1581,940 @@ class GrinderTest extends AnyFunSpec with Matchers {
           t.isAlive && !t.isDaemon
         }
         liveNonDaemonSpawned should be(empty)
+      }
+    }
+  }
+
+  describe("GngrClient") {
+    import java.io.{BufferedReader, DataOutputStream, InputStreamReader}
+    import java.net.{InetAddress, ServerSocket, Socket, SocketTimeoutException}
+    import java.nio.charset.StandardCharsets
+    import java.nio.file.Files
+    import java.security.MessageDigest
+    import java.util.Base64
+    import java.util.concurrent.{ConcurrentHashMap, CopyOnWriteArrayList, CountDownLatch, Executors, TimeUnit}
+    import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
+    import scala.jdk.CollectionConverters._
+
+    def writePortDat(profileDir: File, port: Int): Unit = {
+      val portFile = new File(profileDir, "port.dat")
+      val out = new DataOutputStream(Files.newOutputStream(portFile.toPath))
+      try {
+        out.writeInt(port)
+      } finally {
+        out.close()
+      }
+    }
+
+    def readLineUtf8(in: java.io.InputStream): String = {
+      val buf = new java.io.ByteArrayOutputStream()
+      var b = in.read()
+      while (b != -1 && b != '\n') {
+        buf.write(b)
+        b = in.read()
+      }
+      if (b == -1 && buf.size() == 0) {
+        null
+      } else {
+        val bytes = buf.toByteArray
+        val len = if (bytes.length > 0 && bytes(bytes.length - 1) == '\r') bytes.length - 1 else bytes.length
+        new String(bytes, 0, len, StandardCharsets.UTF_8)
+      }
+    }
+
+    def readExactAck(in: java.io.InputStream): Option[String] = {
+      val b1 = in.read()
+      if (b1 == -1) {
+        None
+      } else {
+        val b2 = in.read()
+        if (b2 == -1) Some(new String(Array(b1.toByte), StandardCharsets.UTF_8))
+        else Some(new String(Array(b1.toByte, b2.toByte), StandardCharsets.UTF_8))
+      }
+    }
+
+    it("should authenticate once, allocate windows, run commands in parallel across windows, and shut down cleanly") {
+      val tempDir = Files.createTempDirectory("grinder-client-protocol-test").toFile
+      val loopback = InetAddress.getByAddress(Array[Byte](127, 0, 0, 1))
+      val controlServer = new ServerSocket(0, 4, loopback)
+      val sessionServer = new ServerSocket(0, 16, loopback)
+      controlServer.setSoTimeout(5000)
+      sessionServer.setSoTimeout(5000)
+
+      val authKey = "secret-test-key"
+      val reusePort = controlServer.getLocalPort
+      val expectedDigest = MessageDigest.getInstance("SHA-256").digest((authKey + reusePort).getBytes(StandardCharsets.UTF_8))
+      val expectedPasskey = Base64.getEncoder.encodeToString(expectedDigest)
+
+      val handshakeCount = new AtomicInteger(0)
+      @volatile var receivedPasskey: String = null
+      @volatile var handshakeAck: Option[String] = None
+      @volatile var controlError: Option[Throwable] = None
+
+      val nextWindowId = new AtomicInteger(1)
+      val failNextNewWindow = new AtomicBoolean(false)
+      val recordedCommands = new CopyOnWriteArrayList[(String, Option[String])]()
+      val parallelNavBarrier = new CountDownLatch(2)
+      val parallelNavReachedBoth = new AtomicBoolean(false)
+      val quitSeen = new CountDownLatch(1)
+      val serverStopping = new AtomicBoolean(false)
+      val pool = Executors.newCachedThreadPool()
+
+      val controlThread = new Thread(() => {
+        try {
+          val sock = controlServer.accept()
+          try {
+            sock.setSoTimeout(5000)
+            val in = sock.getInputStream
+            val line = readLineUtf8(in)
+            receivedPasskey = line.stripPrefix("GRINDER ")
+            handshakeCount.incrementAndGet()
+            val dos = new DataOutputStream(sock.getOutputStream)
+            dos.writeInt(sessionServer.getLocalPort)
+            dos.flush()
+            handshakeAck = readExactAck(in)
+          } finally {
+            sock.close()
+          }
+        } catch {
+          case t: Throwable => controlError = Some(t)
+        }
+      })
+      controlThread.setDaemon(true)
+      controlThread.start()
+
+      val sessionError = new CopyOnWriteArrayList[Throwable]()
+      val sessionAcceptThread = new Thread(() => {
+        while (!serverStopping.get()) {
+          try {
+            val sock = sessionServer.accept()
+            pool.submit(new Runnable {
+              def run(): Unit = {
+                try {
+                  sock.setSoTimeout(5000)
+                  val in = sock.getInputStream
+                  val cmd = readLineUtf8(in)
+                  val dos = new DataOutputStream(sock.getOutputStream)
+                  cmd match {
+                    case "NEW_WINDOW" =>
+                      if (failNextNewWindow.getAndSet(false)) {
+                        dos.writeInt(-1)
+                        dos.flush()
+                        val ack = readExactAck(in)
+                        recordedCommands.add((cmd, ack))
+                      } else {
+                        val id = nextWindowId.getAndIncrement()
+                        dos.writeInt(id)
+                        dos.flush()
+                        val ack = readExactAck(in)
+                        recordedCommands.add((cmd, ack))
+                      }
+                    case c if c.startsWith("WIN ") && c.contains(" TO ") =>
+                      if (c.contains("/parallel-")) {
+                        parallelNavBarrier.countDown()
+                        if (parallelNavBarrier.await(3, TimeUnit.SECONDS)) {
+                          parallelNavReachedBoth.set(true)
+                        }
+                      }
+                      val status = if (c.contains("/bad-url")) 1 else 0
+                      dos.writeInt(status)
+                      dos.flush()
+                      val ack = readExactAck(in)
+                      recordedCommands.add((cmd, ack))
+                    case c if c.startsWith("WIN ") && c.contains(" SET_SIZE ") =>
+                      val status = if (c.startsWith("WIN 99 ")) 1 else 0
+                      dos.writeInt(status)
+                      dos.flush()
+                      val ack = readExactAck(in)
+                      recordedCommands.add((cmd, ack))
+                    case c if c.startsWith("WIN ") && c.endsWith(" SCREENSHOT") =>
+                      val winId = c.split(" ")(1)
+                      val payload = s"png-for-win-$winId".getBytes(StandardCharsets.UTF_8)
+                      dos.writeInt(payload.length)
+                      dos.write(payload)
+                      dos.flush()
+                      val ack = readExactAck(in)
+                      recordedCommands.add((cmd, ack))
+                    case c if c.startsWith("WIN ") && c.endsWith(" CLOSE") =>
+                      dos.writeInt(0)
+                      dos.flush()
+                      val ack = readExactAck(in)
+                      recordedCommands.add((cmd, ack))
+                    case "CLOSE" =>
+                      val ack = readExactAck(in)
+                      recordedCommands.add((cmd, ack))
+                    case "QUIT" =>
+                      val ack = readExactAck(in)
+                      recordedCommands.add((cmd, ack))
+                      quitSeen.countDown()
+                    case other =>
+                      dos.writeInt(1)
+                      dos.flush()
+                      val ack = readExactAck(in)
+                      recordedCommands.add((other, ack))
+                  }
+                } catch {
+                  case t: Throwable => sessionError.add(t)
+                } finally {
+                  sock.close()
+                }
+              }
+            })
+          } catch {
+            case _: Throwable if serverStopping.get() =>
+            case t: Throwable => sessionError.add(t)
+          }
+        }
+      })
+      sessionAcceptThread.setDaemon(true)
+      sessionAcceptThread.start()
+
+      try {
+        writePortDat(tempDir, reusePort)
+        val client = new GngrClient(authKey, tempDir)
+        controlThread.join(5000)
+        controlThread.isAlive should be(false)
+        handshakeCount.get() should be(1)
+        receivedPasskey should be(expectedPasskey)
+        handshakeAck should be(Some("\r\n"))
+
+        val w0 = client.defaultWindow
+        val w1 = client.newWindow()
+        val w2 = client.newWindow()
+        w0.windowId should be(0)
+        w1.windowId should be(1)
+        w2.windowId should be(2)
+
+        failNextNewWindow.set(true)
+        intercept[GngrCommandException] {
+          client.newWindow()
+        }
+
+        val errSetSize = intercept[GngrCommandException] {
+          client.setSize(99, 800, 600)
+        }
+        errSetSize.getMessage should include("status 1")
+
+        val errNav = intercept[GngrCommandException] {
+          w1.navigateTo("http://localhost:8000/bad-url")
+        }
+        errNav.getMessage should include("status 1")
+
+        val f1 = pool.submit(new java.util.concurrent.Callable[(String, Array[Byte])] {
+          def call(): (String, Array[Byte]) = {
+            w1.setSize(800, 600)
+            w1.navigateTo("http://localhost:8000/parallel-1")
+            (w1.id, w1.screenshot())
+          }
+        })
+        val f2 = pool.submit(new java.util.concurrent.Callable[(String, Array[Byte])] {
+          def call(): (String, Array[Byte]) = {
+            w2.setSize(800, 600)
+            w2.navigateTo("http://localhost:8000/parallel-2")
+            (w2.id, w2.screenshot())
+          }
+        })
+
+        val r1 = f1.get(5, TimeUnit.SECONDS)
+        val r2 = f2.get(5, TimeUnit.SECONDS)
+        parallelNavReachedBoth.get() should be(true)
+        new String(r1._2, StandardCharsets.UTF_8) should be("png-for-win-1")
+        new String(r2._2, StandardCharsets.UTF_8) should be("png-for-win-2")
+
+        // close() and quit() must be idempotent
+        w1.close()
+        w1.close()
+        w2.close()
+        client.quit()
+        client.quit()
+        quitSeen.await(5, TimeUnit.SECONDS) should be(true)
+
+        serverStopping.set(true)
+        sessionServer.close()
+        sessionAcceptThread.join(5000)
+        pool.shutdown()
+        pool.awaitTermination(5, TimeUnit.SECONDS) should be(true)
+
+        val cmds = recordedCommands.asScala.toSeq
+        cmds.count(_._1 == "WIN 1 CLOSE") should be(1)
+        cmds.count(_._1 == "WIN 2 CLOSE") should be(1)
+        cmds.count(_._1 == "QUIT") should be(1)
+        cmds.find(_._1 == "QUIT").get._2 should be(None)
+        cmds.filter(_._1 == "NEW_WINDOW").map(_._2) should be(Seq(Some("\r\n"), Some("\r\n"), None))
+        cmds.find(_._1 == "WIN 99 SET_SIZE 800 600").get._2 should be(Some("\r\n"))
+        cmds.find(_._1 == "WIN 1 TO http://localhost:8000/bad-url").get._2 should be(Some("\r\n"))
+
+        controlError should be(None)
+        sessionError.asScala should be(empty)
+      } finally {
+        serverStopping.set(true)
+        controlServer.close()
+        sessionServer.close()
+        pool.shutdownNow()
+        better.files.File(tempDir.toPath).delete()
+      }
+    }
+
+    it("should enforce socket read timeout on stalled responses") {
+      val tempDir = Files.createTempDirectory("grinder-client-timeout-test").toFile
+      val loopback = InetAddress.getByAddress(Array[Byte](127, 0, 0, 1))
+      val controlServer = new ServerSocket(0, 1, loopback)
+      val sessionServer = new ServerSocket(0, 1, loopback)
+      controlServer.setSoTimeout(5000)
+      sessionServer.setSoTimeout(5000)
+
+      val releaseStall = new CountDownLatch(1)
+      val controlThread = new Thread(() => {
+        val sock = controlServer.accept()
+        try {
+          val reader = new BufferedReader(new InputStreamReader(sock.getInputStream, StandardCharsets.UTF_8))
+          reader.readLine()
+          val dos = new DataOutputStream(sock.getOutputStream)
+          dos.writeInt(sessionServer.getLocalPort)
+          dos.flush()
+          sock.getInputStream.read()
+          ()
+        } finally {
+          sock.close()
+        }
+      })
+      val sessionThread = new Thread(() => {
+        val sock = sessionServer.accept()
+        try {
+          val reader = new BufferedReader(new InputStreamReader(sock.getInputStream, StandardCharsets.UTF_8))
+          reader.readLine()
+          releaseStall.await(5, TimeUnit.SECONDS)
+          ()
+        } finally {
+          sock.close()
+        }
+      })
+      controlThread.setDaemon(true)
+      sessionThread.setDaemon(true)
+      controlThread.start()
+      sessionThread.start()
+
+      try {
+        writePortDat(tempDir, controlServer.getLocalPort)
+        val client = new GngrClient("k", Some(tempDir), connectTimeoutMs = 1000, readTimeoutMs = 150)
+        intercept[SocketTimeoutException] {
+          client.defaultWindow.navigateTo("http://localhost:8000/slow")
+        }
+      } finally {
+        releaseStall.countDown()
+        controlServer.close()
+        sessionServer.close()
+        controlThread.join(5000)
+        sessionThread.join(5000)
+        better.files.File(tempDir.toPath).delete()
+      }
+    }
+  }
+
+  describe("Windows Option Parsing") {
+    it("should parse --windows with default 1, validate positive integers, and reject > 1 for firefox") {
+      new Grinder(Seq("gngr", "test-key"), Map.empty).windows should be(1)
+      new Grinder(Seq("gngr", "test-key"), Map("windows" -> "4")).windows should be(4)
+      new Grinder(Seq("gngr", "test-key"), Map("windows" -> " 3 ")).windows should be(3)
+      new Grinder(Seq("firefox"), Map.empty).windows should be(1)
+      new Grinder(Seq("firefox"), Map("windows" -> "1")).windows should be(1)
+
+      new ChangeChecker(Seq("gngr", "test-key"), Map.empty).windows should be(1)
+      new ChangeChecker(Seq("gngr", "test-key"), Map("windows" -> "2")).windows should be(2)
+
+      Seq("", "   ", "0", "-2", "abc").foreach { invalid =>
+        val ex1 = intercept[InvalidConfigurationException] {
+          new Grinder(Seq("gngr", "test-key"), Map("windows" -> invalid))
+        }
+        ex1.getMessage should include("--windows")
+
+        val ex2 = intercept[InvalidConfigurationException] {
+          new ChangeChecker(Seq("gngr", "test-key"), Map("windows" -> invalid))
+        }
+        ex2.getMessage should include("--windows")
+      }
+
+      val ffEx1 = intercept[InvalidConfigurationException] {
+        new Grinder(Seq("firefox"), Map("windows" -> "2"))
+      }
+      ffEx1.getMessage should include("gngr")
+
+      val ffEx2 = intercept[InvalidConfigurationException] {
+        new ChangeChecker(Seq("firefox"), Map("windows" -> "2"))
+      }
+      ffEx2.getMessage should include("gngr")
+    }
+  }
+
+  describe("Multi-Window Grinder Pipeline") {
+    import java.awt.image.BufferedImage
+    import java.io.{ByteArrayOutputStream, PrintStream, StringReader}
+    import java.net.URLEncoder
+    import java.nio.file.{Files, Path, StandardCopyOption}
+    import java.util.Collections
+    import java.util.concurrent.{ConcurrentHashMap, CountDownLatch, TimeUnit}
+    import java.util.concurrent.atomic.AtomicInteger
+    import javax.imageio.ImageIO
+    import scala.jdk.CollectionConverters._
+
+    def makePngBytes(argb: Int): Array[Byte] = {
+      val img = new BufferedImage(8, 8, BufferedImage.TYPE_INT_ARGB)
+      for (y <- 0 until 8; x <- 0 until 8) {
+        img.setRGB(x, y, argb)
+      }
+      val baos = new ByteArrayOutputStream()
+      ImageIO.write(img, "png", baos)
+      baos.toByteArray
+    }
+
+    def withTestEnv(testPairs: Seq[(String, String)])(body: (Path, File) => Unit): Unit = {
+      val tempReportDir = Files.createTempDirectory("grinder-mw-test")
+      val dataDir = new File(s"${Boot.UserDir}/data")
+      val testCasesFile = new File(dataDir, "test-cases.xml")
+      val resultsJsonFile = new File(dataDir, "results.json")
+      val pauseFile = new File(Pause.pauseFileLocation)
+
+      val testCasesBackup: Option[Path] = Option.when(testCasesFile.exists()) {
+        val backup = Files.createTempFile("grinder-testcases-backup", ".xml")
+        Files.copy(testCasesFile.toPath, backup, StandardCopyOption.REPLACE_EXISTING)
+        backup
+      }
+      val resultsBackup: Option[Path] = Option.when(resultsJsonFile.exists()) {
+        val backup = Files.createTempFile("grinder-results-backup", ".json")
+        Files.copy(resultsJsonFile.toPath, backup, StandardCopyOption.REPLACE_EXISTING)
+        backup
+      }
+      val pauseBackup: Option[Path] = Option.when(pauseFile.exists()) {
+        val backup = Files.createTempFile("grinder-pause-backup", ".tmp")
+        Files.move(pauseFile.toPath, backup, StandardCopyOption.REPLACE_EXISTING)
+        backup
+      }
+
+      try {
+        dataDir.mkdirs()
+        val xml =
+          <tests>
+            {testPairs.map { case (testHref, refHref) =>
+              <test id={testHref}>
+                <test-title>{testHref}</test-title>
+                <test-href>{testHref}</test-href>
+                <reference-value>=</reference-value>
+                <reference-href>{refHref}</reference-href>
+              </test>
+            }}
+          </tests>
+        scala.xml.XML.save(testCasesFile.getAbsolutePath, xml, enc = "utf-8")
+        GrinderUtil.clearRefCache()
+        body(tempReportDir, pauseFile)
+      } finally {
+        GrinderUtil.clearRefCache()
+        pauseFile.delete()
+        pauseBackup.foreach { backup =>
+          Files.move(backup, pauseFile.toPath, StandardCopyOption.REPLACE_EXISTING)
+        }
+        testCasesBackup match {
+          case Some(backup) => Files.move(backup, testCasesFile.toPath, StandardCopyOption.REPLACE_EXISTING)
+          case None => testCasesFile.delete()
+        }
+        resultsBackup match {
+          case Some(backup) => Files.move(backup, resultsJsonFile.toPath, StandardCopyOption.REPLACE_EXISTING)
+          case None => resultsJsonFile.delete()
+        }
+        better.files.File(tempReportDir).delete()
+      }
+    }
+
+    def createStubSession(
+      onNavigate: (String, String) => Unit = (_, _) => (),
+      onScreenshot: (String, String) => Array[Byte] = (_, _) => makePngBytes(0xff00ff00)
+    ): (BrowserSession, AtomicInteger, java.util.Set[String], AtomicInteger) = {
+      val openedCount = new AtomicInteger(0)
+      val closedIds = Collections.newSetFromMap(new ConcurrentHashMap[String, java.lang.Boolean]())
+      val quitCount = new AtomicInteger(0)
+
+      val session = new BrowserSession {
+        def openWindows(count: Int): Seq[BrowserWindow] = {
+          (0 until count).map { idx =>
+            openedCount.incrementAndGet()
+            val winId = idx.toString
+            new BrowserWindow {
+              @volatile private var currentUrl: String = ""
+              def id: String = winId
+              def setSize(width: Int, height: Int): Unit = ()
+              def navigateTo(url: String): Unit = {
+                currentUrl = url
+                onNavigate(winId, url)
+              }
+              def screenshot(): Array[Byte] = onScreenshot(winId, currentUrl)
+              def close(): Unit = {
+                closedIds.add(winId)
+                ()
+              }
+            }
+          }
+        }
+        def quit(): Unit = {
+          quitCount.incrementAndGet()
+          ()
+        }
+      }
+      (session, openedCount, closedIds, quitCount)
+    }
+
+    it("should fetch across multiple windows concurrently, deduplicate shared references, and close/quit cleanly") {
+      val pairs = Seq(
+        ("t1.xht", "shared-ref.xht"),
+        ("t2.xht", "shared-ref.xht"),
+        ("t3.xht", "shared-ref.xht"),
+        ("t4.xht", "shared-ref.xht")
+      )
+      withTestEnv(pairs) { (tempReportDir, _) =>
+        val greenBytes = makePngBytes(0xff00ff00)
+        val parallelLatch = new CountDownLatch(2)
+        val sawParallel = new java.util.concurrent.atomic.AtomicBoolean(false)
+        val refFetchCount = new AtomicInteger(0)
+        val screenshotThreads = Collections.newSetFromMap(new ConcurrentHashMap[String, java.lang.Boolean]())
+
+        val (session, openedCount, closedIds, quitCount) = createStubSession(
+          onNavigate = (_, url) => {
+            if (url.endsWith("/shared-ref.xht")) {
+              refFetchCount.incrementAndGet()
+              Thread.sleep(30)
+            } else {
+              parallelLatch.countDown()
+              if (parallelLatch.await(3, TimeUnit.SECONDS)) {
+                sawParallel.set(true)
+              }
+            }
+          },
+          onScreenshot = (_, _) => {
+            screenshotThreads.add(Thread.currentThread().getName)
+            greenBytes
+          }
+        )
+
+        val grinder = new Grinder(
+          Seq("gngr", "test-key"),
+          Map("reportDir" -> tempReportDir.toString, "windows" -> "3", "queue-size" -> "2")
+        ) {
+          override private[grinder] lazy val browserSession: BrowserSession = session
+        }
+
+        val threadsBefore = Thread.getAllStackTraces().keySet().asScala.toSet
+        grinder.run()
+
+        openedCount.get() should be(3)
+        closedIds.asScala should be(Set("0", "1", "2"))
+        quitCount.get() should be(1)
+        sawParallel.get() should be(true)
+        refFetchCount.get() should be(1)
+        screenshotThreads.asScala.size should be >= 2
+
+        val results = ResultParser.getResults(grinder.reportRunPaths.runDir)
+        results.length should be(4)
+        results.forall(_.pass) should be(true)
+
+        val shotsDir = grinder.reportRunPaths.screenshotsDir
+        Seq("t1.xht", "t2.xht", "t3.xht", "t4.xht", "shared-ref.xht").foreach { href =>
+          Files.exists(shotsDir.resolve(URLEncoder.encode(href, "UTF-8") + ".png")) should be(true)
+        }
+
+        val liveNonDaemon = (Thread.getAllStackTraces().keySet().asScala.toSet -- threadsBefore).filter { t =>
+          t.isAlive && !t.isDaemon
+        }
+        liveNonDaemon should be(empty)
+      }
+    }
+
+    it("should support pause and resume across multiple fetchers") {
+      val pairs = Seq(
+        ("p1.xht", "p1-ref.xht"),
+        ("p2.xht", "p2-ref.xht"),
+        ("p3.xht", "p3-ref.xht"),
+        ("p4.xht", "p4-ref.xht")
+      )
+      withTestEnv(pairs) { (tempReportDir, pauseFile) =>
+        val greenBytes = makePngBytes(0xff00ff00)
+        val firstTestDone = new AtomicInteger(0)
+
+        val (session, _, closedIds, quitCount) = createStubSession(
+          onNavigate = (_, url) => {
+            if (!url.endsWith("-ref.xht")) {
+              if (firstTestDone.incrementAndGet() == 1 && !pauseFile.exists()) {
+                pauseFile.createNewFile()
+              }
+            }
+          },
+          onScreenshot = (_, _) => greenBytes
+        )
+
+        val grinder = new Grinder(
+          Seq("gngr", "test-key"),
+          Map("reportDir" -> tempReportDir.toString, "windows" -> "2", "queue-size" -> "2")
+        ) {
+          override private[grinder] lazy val browserSession: BrowserSession = session
+        }
+
+        val outBytes = new ByteArrayOutputStream()
+        val outStream = new PrintStream(outBytes, true, "UTF-8")
+        val threadsBefore = Thread.getAllStackTraces().keySet().asScala.toSet
+        try {
+          scala.Console.withOut(outStream) {
+            scala.Console.withIn(new StringReader("c\n")) {
+              grinder.run()
+            }
+          }
+        } finally {
+          outStream.close()
+        }
+
+        val output = outBytes.toString("UTF-8")
+        output should include("Pausing...")
+        output should include("Paused, stats written")
+        output should include("Continuing")
+
+        closedIds.asScala should be(Set("0", "1"))
+        quitCount.get() should be(1)
+        ResultParser.getResults(grinder.reportRunPaths.runDir).length should be(4)
+
+        val liveNonDaemon = (Thread.getAllStackTraces().keySet().asScala.toSet -- threadsBefore).filter { t =>
+          t.isAlive && !t.isDaemon
+        }
+        liveNonDaemon should be(empty)
+      }
+    }
+
+    it("should stop promptly on --quitOnRegress across multiple fetchers") {
+      val pairs = Seq(
+        ("r1.xht", "r1-ref.xht"),
+        ("r2.xht", "r2-ref.xht"),
+        ("r3.xht", "r3-ref.xht"),
+        ("r4.xht", "r4-ref.xht")
+      )
+      withTestEnv(pairs) { (tempReportDir, _) =>
+        val baseDir = tempReportDir.resolve("baseline")
+        Files.createDirectories(baseDir)
+        val baseJson =
+          """{
+            |  "css21-reftests": {
+            |    "results": [
+            |      {"id": "r1.xht", "pass": true},
+            |      {"id": "r2.xht", "pass": true},
+            |      {"id": "r3.xht", "pass": true},
+            |      {"id": "r4.xht", "pass": true}
+            |    ]
+            |  }
+            |}""".stripMargin
+        Files.writeString(baseDir.resolve("results.json"), baseJson)
+
+        val redBytes = makePngBytes(0xffff0000)
+        val greenBytes = makePngBytes(0xff00ff00)
+        val (session, _, closedIds, quitCount) = createStubSession(
+          onScreenshot = (_, url) => if (url.endsWith("-ref.xht")) greenBytes else redBytes
+        )
+
+        val grinder = new Grinder(
+          Seq("gngr", "test-key"),
+          Map(
+            "reportDir" -> tempReportDir.toString,
+            "baseLine" -> baseDir.toString,
+            "windows" -> "2",
+            "queue-size" -> "1",
+            "quitOnRegress" -> ""
+          )
+        ) {
+          override private[grinder] lazy val browserSession: BrowserSession = session
+        }
+
+        val threadsBefore = Thread.getAllStackTraces().keySet().asScala.toSet
+        intercept[QuitRequestedException] {
+          grinder.run()
+        }
+
+        closedIds.asScala should be(Set("0", "1"))
+        quitCount.get() should be(1)
+        val results = ResultParser.getResults(grinder.reportRunPaths.runDir)
+        results should not be empty
+        results.exists(!_.pass) should be(true)
+
+        val liveNonDaemon = (Thread.getAllStackTraces().keySet().asScala.toSet -- threadsBefore).filter { t =>
+          t.isAlive && !t.isDaemon
+        }
+        liveNonDaemon should be(empty)
+      }
+    }
+
+    it("should unblock single-flight waiters and propagate fatal worker exceptions cleanly") {
+      val pairs = Seq(
+        ("e1.xht", "shared-boom-ref.xht"),
+        ("e2.xht", "shared-boom-ref.xht")
+      )
+      withTestEnv(pairs) { (tempReportDir, _) =>
+        val greenBytes = makePngBytes(0xff00ff00)
+        val bothReachedTest = new CountDownLatch(2)
+
+        val (session, _, closedIds, quitCount) = createStubSession(
+          onNavigate = (_, url) => {
+            if (url.endsWith("/shared-boom-ref.xht")) {
+              Thread.sleep(40)
+              throw new RuntimeException("boom")
+            } else {
+              bothReachedTest.countDown()
+              bothReachedTest.await(3, TimeUnit.SECONDS)
+            }
+          },
+          onScreenshot = (_, _) => greenBytes
+        )
+
+        val grinder = new Grinder(
+          Seq("gngr", "test-key"),
+          Map("reportDir" -> tempReportDir.toString, "windows" -> "2", "queue-size" -> "2")
+        ) {
+          override private[grinder] lazy val browserSession: BrowserSession = session
+        }
+
+        val threadsBefore = Thread.getAllStackTraces().keySet().asScala.toSet
+        val ex = intercept[RuntimeException] {
+          grinder.run()
+        }
+        ex.getMessage should be("boom")
+
+        closedIds.asScala should be(Set("0", "1"))
+        quitCount.get() should be(1)
+        val liveNonDaemon = (Thread.getAllStackTraces().keySet().asScala.toSet -- threadsBefore).filter { t =>
+          t.isAlive && !t.isDaemon
+        }
+        liveNonDaemon should be(empty)
+      }
+    }
+  }
+
+  describe("Multi-Window ChangeChecker Pipeline") {
+    import java.awt.image.BufferedImage
+    import java.io.{ByteArrayOutputStream, PrintStream, StringReader}
+    import java.net.URLEncoder
+    import java.nio.file.{Files, Path, StandardCopyOption}
+    import java.util.Collections
+    import java.util.concurrent.{ConcurrentHashMap, CountDownLatch, TimeUnit}
+    import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
+    import javax.imageio.ImageIO
+    import com.google.gson.JsonParser
+    import scala.jdk.CollectionConverters._
+
+    def makePngBytes(argb: Int): Array[Byte] = {
+      val img = new BufferedImage(8, 8, BufferedImage.TYPE_INT_ARGB)
+      for (y <- 0 until 8; x <- 0 until 8) {
+        img.setRGB(x, y, argb)
+      }
+      val baos = new ByteArrayOutputStream()
+      ImageIO.write(img, "png", baos)
+      baos.toByteArray
+    }
+
+    def withChangeTestEnv(testNames: Seq[(String, Array[Byte])])(body: (Path, Path, File) => Unit): Unit = {
+      val tempDir = Files.createTempDirectory("grinder-changechecker-mw-test")
+      val resourceDir = tempDir.resolve("changeTests")
+      val testsDir = resourceDir.resolve("tests")
+      val refShotsDir = resourceDir.resolve("screenshot")
+      val reportDir = tempDir.resolve("reports")
+      Files.createDirectories(testsDir)
+      Files.createDirectories(refShotsDir)
+      Files.createDirectories(reportDir)
+
+      val pauseFile = new File(Pause.pauseFileLocation)
+      val pauseBackup: Option[Path] = Option.when(pauseFile.exists()) {
+        val backup = Files.createTempFile("grinder-cc-pause-backup", ".tmp")
+        Files.move(pauseFile.toPath, backup, StandardCopyOption.REPLACE_EXISTING)
+        backup
+      }
+
+      try {
+        testNames.foreach { case (name, refBytes) =>
+          Files.writeString(testsDir.resolve(name), s"<html><body>$name</body></html>")
+          Files.write(refShotsDir.resolve(URLEncoder.encode(name, "UTF-8") + ".png"), refBytes)
+        }
+        GrinderUtil.clearRefCache()
+        body(resourceDir, reportDir, pauseFile)
+      } finally {
+        GrinderUtil.clearRefCache()
+        pauseFile.delete()
+        pauseBackup.foreach { backup =>
+          Files.move(backup, pauseFile.toPath, StandardCopyOption.REPLACE_EXISTING)
+        }
+        better.files.File(tempDir).delete()
+      }
+    }
+
+    def createStubSession(
+      onNavigate: (String, String) => Unit = (_, _) => (),
+      onScreenshot: (String, String) => Array[Byte] = (_, _) => makePngBytes(0xff00ff00)
+    ): (BrowserSession, AtomicInteger, java.util.Set[String], AtomicInteger) = {
+      val openedCount = new AtomicInteger(0)
+      val closedIds = Collections.newSetFromMap(new ConcurrentHashMap[String, java.lang.Boolean]())
+      val quitCount = new AtomicInteger(0)
+
+      val session = new BrowserSession {
+        def openWindows(count: Int): Seq[BrowserWindow] = {
+          (0 until count).map { idx =>
+            openedCount.incrementAndGet()
+            val winId = idx.toString
+            new BrowserWindow {
+              @volatile private var currentUrl: String = ""
+              def id: String = winId
+              def setSize(width: Int, height: Int): Unit = ()
+              def navigateTo(url: String): Unit = {
+                currentUrl = url
+                onNavigate(winId, url)
+              }
+              def screenshot(): Array[Byte] = onScreenshot(winId, currentUrl)
+              def close(): Unit = {
+                closedIds.add(winId)
+                ()
+              }
+            }
+          }
+        }
+        def quit(): Unit = {
+          quitCount.incrementAndGet()
+          ()
+        }
+      }
+      (session, openedCount, closedIds, quitCount)
+    }
+
+    it("should run changeTests across multiple windows concurrently and record sorted results") {
+      val greenBytes = makePngBytes(0xff00ff00)
+      val redBytes = makePngBytes(0xffff0000)
+      val tests = Seq(
+        "c1.html" -> greenBytes,
+        "c2.html" -> greenBytes,
+        "c3.html" -> greenBytes,
+        "c4.html" -> greenBytes
+      )
+      withChangeTestEnv(tests) { (resDir, reportDir, _) =>
+        val parallelLatch = new CountDownLatch(2)
+        val sawParallel = new AtomicBoolean(false)
+
+        val (session, openedCount, closedIds, quitCount) = createStubSession(
+          onNavigate = (_, _) => {
+            parallelLatch.countDown()
+            if (parallelLatch.await(3, TimeUnit.SECONDS)) {
+              sawParallel.set(true)
+            }
+          },
+          onScreenshot = (_, url) => if (url.endsWith("/c2.html")) redBytes else greenBytes
+        )
+
+        val checker = new ChangeChecker(
+          Seq("gngr", "test-key"),
+          Map("reportDir" -> reportDir.toString, "windows" -> "2", "queue-size" -> "2")
+        ) {
+          override private[grinder] def resourceDir: better.files.File = better.files.File(resDir)
+          override private[grinder] lazy val browserSession: BrowserSession = session
+        }
+
+        val threadsBefore = Thread.getAllStackTraces().keySet().asScala.toSet
+        checker.run()
+
+        openedCount.get() should be(2)
+        closedIds.asScala should be(Set("0", "1"))
+        quitCount.get() should be(1)
+        sawParallel.get() should be(true)
+
+        val resultsFile = checker.reportRunPaths.runDir.resolve("results.json")
+        val json = new JsonParser().parse(Files.readString(resultsFile)).getAsJsonObject
+        val arr = json.getAsJsonObject("change-tests").getAsJsonArray("results")
+        val parsed = (0 until arr.size()).map { idx =>
+          val obj = arr.get(idx).getAsJsonObject
+          obj.get("id").getAsString -> obj.get("change").getAsBoolean
+        }
+        parsed should be(Seq(
+          "c1.html" -> false,
+          "c2.html" -> true,
+          "c3.html" -> false,
+          "c4.html" -> false
+        ))
+
+        val liveNonDaemon = (Thread.getAllStackTraces().keySet().asScala.toSet -- threadsBefore).filter { t =>
+          t.isAlive && !t.isDaemon
+        }
+        liveNonDaemon should be(empty)
+      }
+    }
+
+    it("should stop promptly on --quitOnChange and support pause/resume across multiple windows") {
+      val greenBytes = makePngBytes(0xff00ff00)
+      val redBytes = makePngBytes(0xffff0000)
+      val tests = Seq(
+        "q1.html" -> greenBytes,
+        "q2.html" -> greenBytes,
+        "q3.html" -> greenBytes,
+        "q4.html" -> greenBytes
+      )
+      withChangeTestEnv(tests) { (resDir, reportDir, pauseFile) =>
+        val (sessionQuit, _, closedQuit, quitCountQuit) = createStubSession(
+          onScreenshot = (_, _) => redBytes
+        )
+        val checkerQuit = new ChangeChecker(
+          Seq("gngr", "test-key"),
+          Map(
+            "reportDir" -> reportDir.toString,
+            "windows" -> "2",
+            "queue-size" -> "1",
+            "quitOnChange" -> ""
+          )
+        ) {
+          override private[grinder] def resourceDir: better.files.File = better.files.File(resDir)
+          override private[grinder] lazy val browserSession: BrowserSession = sessionQuit
+        }
+
+        intercept[QuitRequestedException] {
+          checkerQuit.run()
+        }
+        closedQuit.asScala should be(Set("0", "1"))
+        quitCountQuit.get() should be(1)
+
+        val seenCount = new AtomicInteger(0)
+        val (sessionPause, _, closedPause, quitCountPause) = createStubSession(
+          onNavigate = (_, _) => {
+            if (seenCount.incrementAndGet() == 1 && !pauseFile.exists()) {
+              pauseFile.createNewFile()
+            }
+          },
+          onScreenshot = (_, _) => greenBytes
+        )
+        val checkerPause = new ChangeChecker(
+          Seq("gngr", "test-key"),
+          Map("reportDir" -> reportDir.toString, "windows" -> "2", "queue-size" -> "2")
+        ) {
+          override private[grinder] def resourceDir: better.files.File = better.files.File(resDir)
+          override private[grinder] lazy val browserSession: BrowserSession = sessionPause
+        }
+
+        val outBytes = new ByteArrayOutputStream()
+        val outStream = new PrintStream(outBytes, true, "UTF-8")
+        val threadsBefore = Thread.getAllStackTraces().keySet().asScala.toSet
+        try {
+          scala.Console.withOut(outStream) {
+            scala.Console.withIn(new StringReader("c\n")) {
+              checkerPause.run()
+            }
+          }
+        } finally {
+          outStream.close()
+        }
+
+        val output = outBytes.toString("UTF-8")
+        output should include("Pausing...")
+        output should include("Paused, stats written")
+        output should include("Continuing")
+        closedPause.asScala should be(Set("0", "1"))
+        quitCountPause.get() should be(1)
+
+        val liveNonDaemon = (Thread.getAllStackTraces().keySet().asScala.toSet -- threadsBefore).filter { t =>
+          t.isAlive && !t.isDaemon
+        }
+        liveNonDaemon should be(empty)
       }
     }
   }

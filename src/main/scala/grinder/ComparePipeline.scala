@@ -2,7 +2,9 @@ package grinder
 
 import java.io.File
 import java.util.ArrayDeque
+import java.util.concurrent.{CompletableFuture, ConcurrentHashMap, ExecutionException}
 import java.util.concurrent.locks.ReentrantLock
+import org.openqa.selenium.WebDriverException
 import scala.annotation.tailrec
 
 private[grinder] final case class ComparisonRequest(
@@ -13,6 +15,65 @@ private[grinder] final case class ComparisonRequest(
   refBytesOpt: Option[Array[Byte]]
 )
 
+private[grinder] final case class ChangeComparisonRequest(
+  test: String,
+  testFile: File,
+  refFile: File,
+  testBytesOpt: Option[Array[Byte]]
+)
+
+private[grinder] sealed trait FetchOutcome
+private[grinder] object FetchOutcome {
+  final case class InMemory(bytes: Array[Byte]) extends FetchOutcome
+  case object WrittenToDisk extends FetchOutcome
+  case object Failed extends FetchOutcome
+}
+
+private[grinder] final class ScreenshotFetchCache {
+  private val entries = new ConcurrentHashMap[String, CompletableFuture[FetchOutcome]]()
+  private val writtenFuture = CompletableFuture.completedFuture[FetchOutcome](FetchOutcome.WrittenToDisk)
+
+  def getOrFetch(path: String)(fetch: => Array[Byte]): Option[Array[Byte]] = {
+    val promise = new CompletableFuture[FetchOutcome]()
+    val existing = entries.putIfAbsent(path, promise)
+    if (existing == null) {
+      try {
+        val bytes = fetch
+        promise.complete(FetchOutcome.InMemory(bytes))
+        Some(bytes)
+      } catch {
+        case wde: WebDriverException =>
+          println(String.format("\nError for %s : %s", path, wde.getMessage))
+          promise.complete(FetchOutcome.Failed)
+          None
+        case t: Throwable =>
+          promise.completeExceptionally(t)
+          throw t
+      }
+    } else {
+      val outcome = try {
+        existing.get()
+      } catch {
+        case ee: ExecutionException =>
+          val cause = ee.getCause
+          if (cause != null) throw cause else throw ee
+        case ie: InterruptedException =>
+          Thread.currentThread().interrupt()
+          throw ie
+      }
+      outcome match {
+        case FetchOutcome.InMemory(bytes) => Some(bytes)
+        case FetchOutcome.WrittenToDisk   => None
+        case FetchOutcome.Failed          => None
+      }
+    }
+  }
+
+  def markWritten(path: String): Unit = {
+    entries.put(path, writtenFuture)
+  }
+}
+
 private[grinder] sealed trait CoordinatorEvent
 private[grinder] object CoordinatorEvent {
   case object ShowPausing extends CoordinatorEvent
@@ -22,8 +83,9 @@ private[grinder] object CoordinatorEvent {
   final case class Failed(error: Throwable) extends CoordinatorEvent
 }
 
-private[grinder] class CompareCoordinator[A](val capacity: Int) {
+private[grinder] class CompareCoordinator[A](val capacity: Int, val fetcherCount: Int = 1) {
   require(capacity >= 1, s"Queue capacity must be >= 1, got $capacity")
+  require(fetcherCount >= 1, s"Fetcher count must be >= 1, got $fetcherCount")
 
   private val lock = new ReentrantLock()
   private val cond = lock.newCondition()
@@ -31,13 +93,16 @@ private[grinder] class CompareCoordinator[A](val capacity: Int) {
 
   @volatile private var pauseRequestedFlag = false
   private var pausingNotified = false
-  private var fetcherPaused = false
+  private var pausedFetchers = 0
+  private var doneFetchers = 0
   private var comparatorPaused = false
-  private var fetcherDone = false
   private var comparatorDone = false
   private var stopRequested = false
   private var quitRequested = false
   private var failure: Option[Throwable] = None
+
+  private def allFetchersDone: Boolean = doneFetchers >= fetcherCount
+  private def allFetchersPausedOrDone: Boolean = (pausedFetchers + doneFetchers) >= fetcherCount
 
   private def withLock[T](body: => T): T = {
     lock.lock()
@@ -63,11 +128,14 @@ private[grinder] class CompareCoordinator[A](val capacity: Int) {
     }
     withLock {
       while (!stopRequested && pauseRequestedFlag) {
-        fetcherPaused = true
+        pausedFetchers += 1
         cond.signalAll()
-        cond.await()
+        try {
+          cond.await()
+        } finally {
+          pausedFetchers -= 1
+        }
       }
-      fetcherPaused = false
       !stopRequested
     }
   }
@@ -89,7 +157,7 @@ private[grinder] class CompareCoordinator[A](val capacity: Int) {
 
   def markFetcherDone(): Unit = {
     withLock {
-      fetcherDone = true
+      doneFetchers += 1
       cond.signalAll()
     }
   }
@@ -108,7 +176,7 @@ private[grinder] class CompareCoordinator[A](val capacity: Int) {
           cond.signalAll()
           Some(item)
         } else if (pauseRequestedFlag) {
-          if (fetcherPaused || fetcherDone) {
+          if (allFetchersPausedOrDone) {
             comparatorPaused = true
             cond.signalAll()
             cond.await()
@@ -118,7 +186,7 @@ private[grinder] class CompareCoordinator[A](val capacity: Int) {
             cond.await()
             loop()
           }
-        } else if (fetcherDone) {
+        } else if (allFetchersDone) {
           None
         } else {
           cond.await()
@@ -170,12 +238,12 @@ private[grinder] class CompareCoordinator[A](val capacity: Int) {
           CoordinatorEvent.Failed(failure.get)
         } else if (stopRequested) {
           if (quitRequested) CoordinatorEvent.QuitStop else CoordinatorEvent.Completed
-        } else if (fetcherDone && comparatorDone) {
+        } else if (allFetchersDone && comparatorDone) {
           CoordinatorEvent.Completed
         } else if (pauseRequestedFlag && !pausingNotified) {
           pausingNotified = true
           CoordinatorEvent.ShowPausing
-        } else if (pauseRequestedFlag && (fetcherPaused || fetcherDone) && comparatorPaused) {
+        } else if (pauseRequestedFlag && allFetchersPausedOrDone && comparatorPaused) {
           CoordinatorEvent.AllPaused
         } else {
           cond.await()
@@ -191,7 +259,6 @@ private[grinder] class CompareCoordinator[A](val capacity: Int) {
     withLock {
       pauseRequestedFlag = false
       pausingNotified = false
-      fetcherPaused = false
       comparatorPaused = false
       cond.signalAll()
     }

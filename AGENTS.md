@@ -6,6 +6,9 @@ WebDriver-based CSS2.1 reftest & visual regression harness for `gngr` and `firef
 - When in doubt, ask.
 - Do not inspect any files or processes outside the project directory. If absolutely necessary, explain the reason and plan, and ask before going ahead.
 
+## Protocol
+Documented in `docs/grinder-protocol.md`
+
 ## Build & Commands
 - `sbt test` — Run ScalaTest suite (`GrinderTest`).
 - `sbt assembly` — Build fat JAR (`target/scala-2.13/grinder-assembly-*.jar`).

@@ -14,8 +14,8 @@ object Boot {
   def printHelp(): Unit = {
     println("Please provide a command:")
     println("  prepare [inputDir] [--inputDir=<path>|--input-dir=<path>]")
-    println("  compare <browserName> [key] [--key=<key>] [--profileDir=<path>|--profile=<name>] [--reportDir=<path>|--report-dir=<path>] [--baseLine=<path>] [--hrefFilter=<substring>] [--failureScale=<number>] [--queue-size=<n>] [--quitOnRegress]")
-    println("  checkChange <browserName> [key] [--key=<key>] [--profileDir=<path>|--profile=<name>] [--reportDir=<path>|--report-dir=<path>] [--nameFilter=<substring>] [--failureScale=<number>] [--quitOnChange]")
+    println("  compare <browserName> [key] [--key=<key>] [--profileDir=<path>|--profile=<name>] [--reportDir=<path>|--report-dir=<path>] [--baseLine=<path>] [--hrefFilter=<substring>] [--failureScale=<number>] [--queue-size=<n>] [--windows=<n>] [--quitOnRegress]")
+    println("  checkChange <browserName> [key] [--key=<key>] [--profileDir=<path>|--profile=<name>] [--reportDir=<path>|--report-dir=<path>] [--nameFilter=<substring>] [--failureScale=<number>] [--queue-size=<n>] [--windows=<n>] [--quitOnChange]")
     println("  checkBase <newDir> <baseDir>")
     println("  updateBase <newDir> <baseDir> [--yes|--all]")
     println("  benchmark <url> --key=<key> [--profileDir=<path>|--profile=<name>]")
@@ -42,6 +42,7 @@ object Boot {
     println("  --hrefFilter=<substring>  Only run tests whose href contains <substring>")
     println("  --failureScale=<number>   Scale factor (default: 1.0) for pixel-difference failure threshold")
     println("  --queue-size=<n>          Max queued comparison tasks (default: 4)")
+    println("  --windows=<n>             Number of concurrent gngr windows (default: 1; gngr only)")
     println("  --quitOnRegress           Stop immediately when a regression against --baseLine is found")
   }
 
@@ -57,6 +58,8 @@ object Boot {
     println("  --report-dir=<path>       Alias for --reportDir")
     println("  --nameFilter=<substring>  Only run tests whose filename contains <substring>")
     println("  --failureScale=<number>   Scale factor (default: 1.0) for pixel-difference failure threshold")
+    println("  --queue-size=<n>          Max queued comparison tasks (default: 4)")
+    println("  --windows=<n>             Number of concurrent gngr windows (default: 1; gngr only)")
     println("  --quitOnChange            Stop immediately when a visual change is detected")
   }
 

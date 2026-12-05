@@ -1,22 +1,22 @@
 package grinder
 
 import java.io.File
-import java.util.concurrent.TimeUnit
-import org.openqa.selenium.OutputType
-import org.openqa.selenium.firefox.FirefoxDriver
-import me.tongfei.progressbar.ProgressBar
-import org.openqa.selenium.Dimension
+import java.nio.file.{Files, Paths}
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
-import org.openqa.selenium.WebDriverException
-import java.nio.file.FileSystems
-import java.nio.file.Paths
-import java.nio.file.Files
+import java.util.concurrent.atomic.AtomicInteger
+import me.tongfei.progressbar.ProgressBar
+import org.openqa.selenium.TakesScreenshot
+import org.openqa.selenium.WebDriver
+import org.openqa.selenium.firefox.FirefoxDriver
+import scala.collection.mutable
+import scala.util.control.NonFatal
 
 case class TestResult(id: String, pass: Boolean)
 
 object Grinder {
   val DefaultQueueSize: Int = 4
+  val DefaultWindows: Int = 1
 
   private[grinder] def parseQueueSize(options: Map[String, String]): Int = {
     options.get("queue-size") match {
@@ -29,6 +29,28 @@ object Grinder {
           case _ =>
             throw new InvalidConfigurationException(
               s"Invalid --queue-size value: '$raw'. Expected a positive integer."
+            )
+        }
+    }
+  }
+
+  private[grinder] def parseWindows(options: Map[String, String], browserName: String): Int = {
+    options.get("windows") match {
+      case None => DefaultWindows
+      case Some(raw) =>
+        val trimmed = raw.trim
+        val parsed = scala.util.Try(trimmed.toInt).toOption
+        parsed match {
+          case Some(n) if n > 0 =>
+            if (n > 1 && browserName != "gngr") {
+              throw new InvalidConfigurationException(
+                s"--windows > 1 is only supported for browser 'gngr', got '$browserName'"
+              )
+            }
+            n
+          case _ =>
+            throw new InvalidConfigurationException(
+              s"Invalid --windows value: '$raw'. Expected a positive integer."
             )
         }
     }
@@ -65,11 +87,11 @@ class Grinder(args: Seq[String], options: Map[String, String]) {
     .flatMap(s => scala.util.Try(java.lang.Double.parseDouble(s)).toOption)
     .getOrElse(1d)
   private[grinder] val queueSize: Int = Grinder.parseQueueSize(options)
+  val browserName = args(0)
+  private[grinder] val windows: Int = Grinder.parseWindows(options, browserName)
   val profileDirOpt = GngrDriver.extractProfileDir(options)
 
-  val browserName = args(0)
-
-  lazy val driver = browserName match {
+  lazy val driver: WebDriver & TakesScreenshot = browserName match {
     case "gngr" => {
       val keyOpt = args.lift(1).orElse(options.get("key")).map(_.trim).filter(_.nonEmpty)
       keyOpt match {
@@ -80,8 +102,9 @@ class Grinder(args: Seq[String], options: Map[String, String]) {
     case "firefox" => new FirefoxDriver()
   }
 
-  private def navigateToPage(link: String): Unit = {
-    driver.navigate.to(s"$referenceDirectory/$link")
+  private[grinder] lazy val browserSession: BrowserSession = driver match {
+    case gngr: GngrDriver => new GngrBrowserSession(gngr.client)
+    case other            => new WebDriverBrowserSession(other)
   }
 
   def run(): Unit = {
@@ -111,221 +134,247 @@ class Grinder(args: Seq[String], options: Map[String, String]) {
       }
     val selectedTests = Jumbler.jumbledUp(filteredTests, 0)
 
+    val session = browserSession
     try {
-      // driver.manage().window().maximize()
-      driver.manage().window().setSize(new Dimension(800, 800))
+      val activeWindows = if (selectedTests.isEmpty) 1 else Math.min(windows, selectedTests.length)
+      val openWindows = session.openWindows(activeWindows)
+      try {
+        openWindows.foreach(_.setSize(800, 800))
 
-      driver.manage().timeouts().implicitlyWait(20, TimeUnit.SECONDS)
+        val pb = ProgressBar.builder()
+          .setTaskName("Test")
+          .setInitialMax(selectedTests.length)
+          .setUpdateIntervalMillis(250)
+          .build()
+        val pbLock = new AnyRef
+        var pbStopped = false
+        var timerRunning = false
 
-      val pb = ProgressBar.builder()
-        .setTaskName("Test")
-        .setInitialMax(selectedTests.length)
-        .setUpdateIntervalMillis(250)
-        .build()
-      val pbLock = new AnyRef
-      var pbStopped = false
-      var timerRunning = false
-
-      def startTimer(): Unit = {
-        if (!timerRunning) {
-          timer.start()
-          timerRunning = true
-        }
-      }
-
-      def stopTimerIfRunning(): Unit = {
-        if (timerRunning) {
-          timer.stop()
-          timerRunning = false
-        }
-      }
-
-      def stopProgressBar(): Unit = {
-        pbLock.synchronized {
-          if (!pbStopped) {
-            pbStopped = true
-            pb.close()
+        def startTimer(): Unit = {
+          if (!timerRunning) {
+            timer.start()
+            timerRunning = true
           }
         }
-      }
 
-      try {
-        startTimer()
-        if (selectedTests.isEmpty) {
-          stopTimerIfRunning()
-        } else {
-          val coordinator = new CompareCoordinator[ComparisonRequest](queueSize)
+        def stopTimerIfRunning(): Unit = {
+          if (timerRunning) {
+            timer.stop()
+            timerRunning = false
+          }
+        }
 
-          val fetcherThread = new Thread(
-            () => {
-              try {
-                val iter = selectedTests.iterator
-                var keepGoing = true
-                while (keepGoing && iter.hasNext) {
-                  if (!coordinator.fetcherBeforeNextTask(() => Pause.isPauseRequested)) {
-                    keepGoing = false
-                  } else {
-                    val test = iter.next()
-                    val testFile = new File(s"$imageDirectory/${enc(test.testHref)}.png")
-                    val refFile = new File(s"$imageDirectory/${enc(test.referenceHref)}.png")
-                    val testBytesOpt = navAndSnap(test.testHref)
-                    val refBytesOpt = navAndSnap(test.referenceHref)
-                    val req = ComparisonRequest(test, testFile, refFile, testBytesOpt, refBytesOpt)
-                    if (!coordinator.enqueue(req)) {
-                      keepGoing = false
-                    }
-                  }
-                }
-                if (keepGoing && Pause.isPauseRequested) {
-                  coordinator.requestPause()
-                }
-              } catch {
-                case t: Throwable => coordinator.recordFailure(t)
-              } finally {
-                coordinator.markFetcherDone()
-              }
-            },
-            "grinder-fetcher"
-          )
+        def stopProgressBar(): Unit = {
+          pbLock.synchronized {
+            if (!pbStopped) {
+              pbStopped = true
+              pb.close()
+            }
+          }
+        }
 
-          val comparatorThread = new Thread(
-            () => {
-              try {
-                var keepGoing = true
-                while (keepGoing) {
-                  coordinator.dequeueOrPause(() => Pause.isPauseRequested) match {
-                    case None =>
-                      keepGoing = false
-                    case Some(req) =>
-                      req.testBytesOpt.foreach(bytes => FileUtils.writeFile(req.testFile.getPath, bytes))
-                      req.refBytesOpt.foreach(bytes => FileUtils.writeFile(req.refFile.getPath, bytes))
+        try {
+          startTimer()
+          if (selectedTests.isEmpty) {
+            stopTimerIfRunning()
+          } else {
+            val coordinator = new CompareCoordinator[ComparisonRequest](queueSize, fetcherCount = activeWindows)
+            val fetchCache = new ScreenshotFetchCache()
+            val nextIndex = new AtomicInteger(0)
+            val writtenPaths = mutable.HashSet.empty[String]
 
-                      val same = GrinderUtil.isScreenShotSame(
-                        req.testFile,
-                        req.refFile,
-                        failureScale,
-                        req.testBytesOpt,
-                        req.refBytesOpt
-                      )
-                      val result = TestResult(req.test.testHref, same)
-                      results +:= result
-                      if (same) {
-                        passes += 1
-                      } else {
-                        fails += 1
-                      }
-
-                      val baseLineResultOpt = baseLineResultsOpt.flatMap(_.get(result.id))
-
-                      baseLineResultOpt.foreach { blResult =>
-                        if (same) {
-                          if (!blResult.pass) { progressions += 1 }
-                        } else {
-                          if (blResult.pass) { regressions += 1 }
-                        }
-                      }
-
-                      pbLock.synchronized {
-                        if (!pbStopped) {
-                          pb.step()
-                          pb.setExtraMessage(
-                            "Fails: " + fails + (if (baseLineResultsOpt.isDefined) { " Progs: " + progressions } else "")
-                          )
-                        }
-                      }
-
-                      if (isStopRequired(result, baseLineResultOpt)) {
-                        if (imgUploadEnabled) {
-                          val testPath = req.testFile.toPath()
-                          ImgUpload.uploadImgur(testPath)
-                          val refPath = req.refFile.toPath()
-                          ImgUpload.uploadImgur(refPath)
-                        }
-                        coordinator.requestQuit()
+            val fetcherThreads = openWindows.zipWithIndex.map { case (window, idx) =>
+              val threadName = if (activeWindows == 1) "grinder-fetcher" else s"grinder-fetcher-$idx"
+              new Thread(
+                () => {
+                  try {
+                    var keepGoing = true
+                    var exhausted = false
+                    while (keepGoing && !exhausted) {
+                      if (!coordinator.fetcherBeforeNextTask(() => Pause.isPauseRequested)) {
                         keepGoing = false
+                      } else {
+                        val i = nextIndex.getAndIncrement()
+                        if (i >= selectedTests.length) {
+                          exhausted = true
+                        } else {
+                          val test = selectedTests(i)
+                          val testFile = new File(s"$imageDirectory/${enc(test.testHref)}.png")
+                          val refFile = new File(s"$imageDirectory/${enc(test.referenceHref)}.png")
+                          val testBytesOpt = navAndSnap(window, fetchCache, test.testHref)
+                          val refBytesOpt = navAndSnap(window, fetchCache, test.referenceHref)
+                          val req = ComparisonRequest(test, testFile, refFile, testBytesOpt, refBytesOpt)
+                          if (!coordinator.enqueue(req)) {
+                            keepGoing = false
+                          }
+                        }
                       }
+                    }
+                    if (keepGoing && Pause.isPauseRequested) {
+                      coordinator.requestPause()
+                    }
+                  } catch {
+                    case t: Throwable => coordinator.recordFailure(t)
+                  } finally {
+                    try window.close() catch { case NonFatal(_) => }
+                    coordinator.markFetcherDone()
                   }
-                }
-              } catch {
-                case t: Throwable => coordinator.recordFailure(t)
-              } finally {
-                coordinator.markComparatorDone()
-              }
-            },
-            "grinder-comparator"
-          )
+                },
+                threadName
+              )
+            }
 
-          fetcherThread.start()
-          comparatorThread.start()
+            val comparatorThread = new Thread(
+              () => {
+                try {
+                  var keepGoing = true
+                  while (keepGoing) {
+                    coordinator.dequeueOrPause(() => Pause.isPauseRequested) match {
+                      case None =>
+                        keepGoing = false
+                      case Some(req) =>
+                        req.testBytesOpt.foreach { bytes =>
+                          if (writtenPaths.add(req.test.testHref)) {
+                            FileUtils.writeFile(req.testFile.getPath, bytes)
+                            fetchCache.markWritten(req.test.testHref)
+                          }
+                        }
+                        req.refBytesOpt.foreach { bytes =>
+                          if (writtenPaths.add(req.test.referenceHref)) {
+                            FileUtils.writeFile(req.refFile.getPath, bytes)
+                            fetchCache.markWritten(req.test.referenceHref)
+                          }
+                        }
 
-          try {
-            var done = false
-            while (!done) {
-              coordinator.awaitNextEvent() match {
-                case CoordinatorEvent.ShowPausing =>
-                  pbLock.synchronized {
-                    if (!pbStopped) {
-                      pb.pause()
+                        val same = GrinderUtil.isScreenShotSame(
+                          req.testFile,
+                          req.refFile,
+                          failureScale,
+                          req.testBytesOpt,
+                          req.refBytesOpt
+                        )
+                        val result = TestResult(req.test.testHref, same)
+                        results +:= result
+                        if (same) {
+                          passes += 1
+                        } else {
+                          fails += 1
+                        }
+
+                        val baseLineResultOpt = baseLineResultsOpt.flatMap(_.get(result.id))
+
+                        baseLineResultOpt.foreach { blResult =>
+                          if (same) {
+                            if (!blResult.pass) { progressions += 1 }
+                          } else {
+                            if (blResult.pass) { regressions += 1 }
+                          }
+                        }
+
+                        pbLock.synchronized {
+                          if (!pbStopped) {
+                            pb.step()
+                            pb.setExtraMessage(
+                              "Fails: " + fails + (if (baseLineResultsOpt.isDefined) { " Progs: " + progressions } else "")
+                            )
+                          }
+                        }
+
+                        if (isStopRequired(result, baseLineResultOpt)) {
+                          if (imgUploadEnabled) {
+                            val testPath = req.testFile.toPath()
+                            ImgUpload.uploadImgur(testPath)
+                            val refPath = req.refFile.toPath()
+                            ImgUpload.uploadImgur(refPath)
+                          }
+                          coordinator.requestQuit()
+                          keepGoing = false
+                        }
                     }
                   }
-                  println("\nPausing...")
+                } catch {
+                  case t: Throwable => coordinator.recordFailure(t)
+                } finally {
+                  coordinator.markComparatorDone()
+                }
+              },
+              "grinder-comparator"
+            )
 
-                case CoordinatorEvent.AllPaused =>
-                  stopTimerIfRunning()
-                  printStats()
-                  println(s"\n${Console.BOLD}Paused, stats written. Type `C` or `c` to continue, anything else to quit.${Console.RESET}")
-                  val response = io.StdIn.readLine()
-                  if (response != null && response.matches("[cC]")) {
-                    Pause.init()
+            fetcherThreads.foreach(_.start())
+            comparatorThread.start()
+
+            try {
+              var done = false
+              while (!done) {
+                coordinator.awaitNextEvent() match {
+                  case CoordinatorEvent.ShowPausing =>
                     pbLock.synchronized {
                       if (!pbStopped) {
-                        pb.resume()
+                        pb.pause()
                       }
                     }
-                    startTimer()
-                    println("Continuing")
-                    coordinator.resumeFromPause()
-                  } else {
-                    coordinator.requestQuit()
-                    fetcherThread.join()
+                    println("\nPausing...")
+
+                  case CoordinatorEvent.AllPaused =>
+                    stopTimerIfRunning()
+                    printStats()
+                    println(s"\n${Console.BOLD}Paused, stats written. Type `C` or `c` to continue, anything else to quit.${Console.RESET}")
+                    val response = io.StdIn.readLine()
+                    if (response != null && response.matches("[cC]")) {
+                      Pause.init()
+                      pbLock.synchronized {
+                        if (!pbStopped) {
+                          pb.resume()
+                        }
+                      }
+                      startTimer()
+                      println("Continuing")
+                      coordinator.resumeFromPause()
+                    } else {
+                      coordinator.requestQuit()
+                      fetcherThreads.foreach(_.join())
+                      comparatorThread.join()
+                      stopProgressBar()
+                      printStats()
+                      throw new QuitRequestedException
+                    }
+
+                  case CoordinatorEvent.QuitStop =>
+                    fetcherThreads.foreach(_.join())
                     comparatorThread.join()
+                    stopTimerIfRunning()
                     stopProgressBar()
                     printStats()
                     throw new QuitRequestedException
-                  }
 
-                case CoordinatorEvent.QuitStop =>
-                  fetcherThread.join()
-                  comparatorThread.join()
-                  stopTimerIfRunning()
-                  stopProgressBar()
-                  printStats()
-                  throw new QuitRequestedException
+                  case CoordinatorEvent.Completed =>
+                    fetcherThreads.foreach(_.join())
+                    comparatorThread.join()
+                    stopTimerIfRunning()
+                    done = true
 
-                case CoordinatorEvent.Completed =>
-                  fetcherThread.join()
-                  comparatorThread.join()
-                  stopTimerIfRunning()
-                  done = true
-
-                case CoordinatorEvent.Failed(err) =>
-                  fetcherThread.join()
-                  comparatorThread.join()
-                  stopTimerIfRunning()
-                  throw err
+                  case CoordinatorEvent.Failed(err) =>
+                    fetcherThreads.foreach(_.join())
+                    comparatorThread.join()
+                    stopTimerIfRunning()
+                    throw err
+                }
               }
+            } finally {
+              coordinator.requestAbort()
+              fetcherThreads.foreach(_.join())
+              comparatorThread.join()
             }
-          } finally {
-            coordinator.requestAbort()
-            fetcherThread.join()
-            comparatorThread.join()
           }
+        } finally {
+          stopProgressBar()
         }
       } finally {
-        stopProgressBar()
+        openWindows.foreach(w => try w.close() catch { case NonFatal(_) => })
       }
     } finally {
-      driver.quit()
+      session.quit()
     }
 
     printStats()
@@ -389,27 +438,12 @@ class Grinder(args: Seq[String], options: Map[String, String]) {
     }
   }
 
-  private var visited: Set[String] = Set()
-
-  private def navAndSnap(path: String): Option[Array[Byte]] = {
-    if (!visited.contains(path)) {
-      visited += path
-      try {
-        navigateToPage(path)
-        Some(takeScreenShot())
-      } catch {
-        case wde: WebDriverException =>
-          println(s"\nError for $path : ${wde.getMessage}")
-          None
-      }
-    } else {
-      None
+  private def navAndSnap(window: BrowserWindow, cache: ScreenshotFetchCache, path: String): Option[Array[Byte]] = {
+    cache.getOrFetch(path) {
+      window.navigateTo(s"$referenceDirectory/$path")
+      window.screenshot()
     }
   }
 
   private def enc(s: String) = java.net.URLEncoder.encode(s, "UTF-8")
-
-  private def takeScreenShot(): Array[Byte] = {
-    driver.getScreenshotAs(OutputType.BYTES)
-  }
 }

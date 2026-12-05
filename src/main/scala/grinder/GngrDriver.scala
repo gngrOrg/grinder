@@ -23,6 +23,7 @@ package grinder
 import java.io.DataInputStream
 import java.io.File
 import java.io.FileInputStream
+import java.io.IOException
 import java.io.OutputStreamWriter
 import java.net.InetAddress
 import java.net.Socket
@@ -32,6 +33,7 @@ import org.openqa.selenium.Cookie
 import org.openqa.selenium.OutputType
 import org.openqa.selenium.TakesScreenshot
 import org.openqa.selenium.WebDriver
+import org.openqa.selenium.WebDriverException
 import org.openqa.selenium.WebDriver.ImeHandler
 import org.openqa.selenium.WebDriver.Navigation
 import org.openqa.selenium.WebDriver.Options
@@ -211,6 +213,14 @@ class GngrDriver(authKey: String, val profileDir: Option[File] = None) extends W
           writer.flush()
           val dis = new DataInputStream(is)
           val fileSize = dis.readInt()
+          if (fileSize <= 0) {
+            try {
+              sendAck(writer)
+            } catch {
+              case _: IOException =>
+            }
+            throw new WebDriverException(s"Failed to capture screenshot: gngr returned invalid size $fileSize")
+          }
           val bytes = new Array[Byte](fileSize)
           dis.readFully(bytes)
           sendAck(writer)

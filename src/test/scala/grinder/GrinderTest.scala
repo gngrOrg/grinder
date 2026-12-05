@@ -338,6 +338,120 @@ class GrinderTest extends AnyFunSpec with Matchers {
         better.files.File(tempDir.toPath).delete()
       }
     }
+
+    it("should throw WebDriverException and ACK cleanly when screenshot returns a non-positive size") {
+      import java.io.{BufferedReader, DataOutputStream, InputStreamReader}
+      import java.net.{InetAddress, ServerSocket}
+      import java.nio.file.Files
+      import org.openqa.selenium.{OutputType, WebDriverException}
+
+      val tempDir = Files.createTempDirectory("grinder-driver-screenshot-test").toFile
+      val loopback = InetAddress.getByAddress(Array[Byte](127, 0, 0, 1))
+      val controlServer = new ServerSocket(0, 1, loopback)
+      val sessionServer = new ServerSocket(0, 4, loopback)
+      controlServer.setSoTimeout(5000)
+      sessionServer.setSoTimeout(5000)
+
+      val validBytes = Array[Byte](1, 2, 3, 4, 5)
+      @volatile var controlError: Option[Throwable] = None
+      @volatile var sessionError: Option[Throwable] = None
+      @volatile var sessionRequests: Seq[(String, String, Boolean)] = Seq.empty
+
+      val controlThread = new Thread(() => {
+        try {
+          val client = controlServer.accept()
+          try {
+            client.setSoTimeout(5000)
+            val reader = new BufferedReader(new InputStreamReader(client.getInputStream, "UTF-8"))
+            val dos = new DataOutputStream(client.getOutputStream)
+            reader.readLine()
+            dos.writeInt(sessionServer.getLocalPort)
+            dos.flush()
+            reader.readLine()
+            ()
+          } finally {
+            client.close()
+          }
+        } catch {
+          case t: Throwable => controlError = Some(t)
+        }
+      })
+      controlThread.setDaemon(true)
+      controlThread.start()
+
+      val sessionThread = new Thread(() => {
+        try {
+          val responses: Seq[DataOutputStream => Unit] = Seq(
+            dos => dos.writeInt(-1),
+            dos => dos.writeInt(0),
+            dos => {
+              dos.writeInt(validBytes.length)
+              dos.write(validBytes)
+            }
+          )
+          responses.foreach { writeReply =>
+            val client = sessionServer.accept()
+            try {
+              client.setSoTimeout(5000)
+              val reader = new BufferedReader(new InputStreamReader(client.getInputStream, "UTF-8"))
+              val dos = new DataOutputStream(client.getOutputStream)
+              val cmd = reader.readLine()
+              writeReply(dos)
+              dos.flush()
+              val ack = reader.readLine()
+              val eof = reader.readLine() == null
+              sessionRequests = sessionRequests :+ (cmd, ack, eof)
+            } finally {
+              client.close()
+            }
+          }
+        } catch {
+          case t: Throwable => sessionError = Some(t)
+        }
+      })
+      sessionThread.setDaemon(true)
+      sessionThread.start()
+
+      try {
+        val portFile = new File(tempDir, "port.dat")
+        val portOut = new DataOutputStream(Files.newOutputStream(portFile.toPath))
+        try {
+          portOut.writeInt(controlServer.getLocalPort)
+        } finally {
+          portOut.close()
+        }
+
+        val driver = new GngrDriver("test-key", tempDir)
+
+        val exNeg = intercept[WebDriverException] {
+          driver.getScreenshotAs(OutputType.BYTES)
+        }
+        exNeg.getMessage should include("-1")
+
+        val exZero = intercept[WebDriverException] {
+          driver.getScreenshotAs(OutputType.BYTES)
+        }
+        exZero.getMessage should include("0")
+
+        driver.getScreenshotAs(OutputType.BYTES) should be(validBytes)
+
+        controlThread.join(5000)
+        sessionThread.join(5000)
+        controlThread.isAlive should be(false)
+        sessionThread.isAlive should be(false)
+        controlError should be(None)
+        sessionError should be(None)
+        sessionRequests should be(Seq(
+          ("SCREENSHOT", "ACK", true),
+          ("SCREENSHOT", "ACK", true),
+          ("SCREENSHOT", "ACK", true)
+        ))
+      } finally {
+        controlServer.close()
+        sessionServer.close()
+        better.files.File(tempDir.toPath).delete()
+      }
+    }
   }
 
   describe("CLI Option Parsing") {
@@ -1409,6 +1523,58 @@ class GrinderTest extends AnyFunSpec with Matchers {
           grinder.run()
         }
         ex.getMessage should be("boom")
+
+        val liveNonDaemonSpawned = (Thread.getAllStackTraces().keySet().asScala.toSet -- threadsBefore).filter { t =>
+          t.isAlive && !t.isDaemon
+        }
+        liveNonDaemonSpawned should be(empty)
+      }
+    }
+
+    it("should record failure and continue when screenshot capture throws WebDriverException") {
+      import org.openqa.selenium.WebDriverException
+
+      val pairs = Seq(
+        ("fail-test.xht", "fail-test-ref.xht"),
+        ("fail-both.xht", "fail-both-ref.xht"),
+        ("ok.xht", "ok-ref.xht")
+      )
+      withTestEnv(pairs) { (tempReportDir, _) =>
+        val greenBytes = makePngBytes(0xff00ff00)
+        val stubDriver = createStubDriver(
+          onScreenshot = url => {
+            val href = url.substring(url.lastIndexOf('/') + 1)
+            if (href == "fail-test.xht" || href == "fail-both.xht" || href == "fail-both-ref.xht") {
+              throw new WebDriverException(s"Failed to capture screenshot for $href")
+            }
+            greenBytes
+          }
+        )
+
+        val grinder = new Grinder(
+          Seq("gngr", "test-key"),
+          Map("reportDir" -> tempReportDir.toString, "queue-size" -> "2")
+        ) {
+          override lazy val driver: WebDriver & TakesScreenshot = stubDriver
+        }
+
+        val threadsBefore = Thread.getAllStackTraces().keySet().asScala.toSet
+        grinder.run()
+
+        val results = ResultParser.getResults(grinder.reportRunPaths.runDir).map(r => r.id -> r.pass).toMap
+        results should be(Map(
+          "fail-test.xht" -> false,
+          "fail-both.xht" -> false,
+          "ok.xht" -> true
+        ))
+
+        val shotsDir = grinder.reportRunPaths.screenshotsDir
+        Seq("fail-test.xht", "fail-both.xht", "fail-both-ref.xht").foreach { href =>
+          Files.exists(shotsDir.resolve(URLEncoder.encode(href, "UTF-8") + ".png")) should be(false)
+        }
+        Seq("fail-test-ref.xht", "ok.xht", "ok-ref.xht").foreach { href =>
+          Files.exists(shotsDir.resolve(URLEncoder.encode(href, "UTF-8") + ".png")) should be(true)
+        }
 
         val liveNonDaemonSpawned = (Thread.getAllStackTraces().keySet().asScala.toSet -- threadsBefore).filter { t =>
           t.isAlive && !t.isDaemon

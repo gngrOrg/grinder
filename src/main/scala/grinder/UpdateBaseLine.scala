@@ -1,5 +1,7 @@
 package grinder
 
+import java.net.URLEncoder
+import java.nio.charset.StandardCharsets
 import java.nio.file._
 import scala.collection.mutable.ListBuffer
 
@@ -43,8 +45,8 @@ object UpdateBaseLine {
   def printHelp(): Unit = {
     println("Usage: updateBase <newDir> <baseDir> [--yes|--all]")
     println("  <newDir>      Path to the new test run directory containing results.json and screenshots/")
-    println("  <baseDir>     Path to the baseline directory to update")
-    println("  --yes, --all  Accept and copy all newlyAdded, progressions, and regressions without prompting")
+    println("  <baseDir>     Path to the baseline directory to update (supports both compare and checkChange runs)")
+    println("  --yes, --all  Accept and copy all newlyAdded, progressions, and regressions/changes without prompting")
   }
 
   /** Updates baseline screenshots and `results.json` from a newer test run (`--yes` / `--all` skips prompts). */
@@ -59,6 +61,109 @@ object UpdateBaseLine {
   }
 
   private def runUpdate(newPathStr: String, basePathStr: String, autoYes: Boolean): Unit = {
+    val newPath = Paths.get(newPathStr).toAbsolutePath.normalize()
+    val basePath = Paths.get(basePathStr).toAbsolutePath.normalize()
+    if (ResultParser.isChangeTestResults(newPath)) {
+      runChangeTestUpdate(newPath, basePath, autoYes)
+    } else {
+      runCompareUpdate(newPathStr, basePathStr, autoYes)
+    }
+  }
+
+  private def resolveChangeTestSourceScreenshot(newPath: Path, id: String): Option[Path] = {
+    val encodedName = URLEncoder.encode(id, StandardCharsets.UTF_8.name()) + ".png"
+    val rawName = id + ".png"
+    val candidates = Seq(
+      newPath.resolve("screenshots").resolve(encodedName),
+      newPath.resolve("screenshot").resolve(encodedName),
+      newPath.resolve("screenshots").resolve(rawName),
+      newPath.resolve("screenshot").resolve(rawName)
+    )
+    candidates.find(Files.exists(_))
+  }
+
+  private def resolveChangeTestTargetDir(basePath: Path): Path = {
+    if (Option(basePath.getFileName).map(_.toString).contains("screenshot")) basePath
+    else basePath.resolve("screenshot")
+  }
+
+  private def copyChangeTestScreenshot(newPath: Path, targetDir: Path, id: String): Boolean = {
+    resolveChangeTestSourceScreenshot(newPath, id) match {
+      case Some(fromPath) =>
+        val encodedName = URLEncoder.encode(id, StandardCharsets.UTF_8.name()) + ".png"
+        val toPath = targetDir.resolve(encodedName)
+        Option(toPath.getParent).foreach(Files.createDirectories(_))
+        Files.copy(fromPath, toPath, StandardCopyOption.REPLACE_EXISTING)
+        true
+      case None =>
+        println(s"Warning: missing new screenshot for $id")
+        false
+    }
+  }
+
+  private def runChangeTestUpdate(newPath: Path, basePath: Path, autoYes: Boolean): Unit = {
+    val targetDir = resolveChangeTestTargetDir(basePath)
+    val results = ResultParser.getChangeResults(newPath)
+    val changed = results.filter(_.change).sortBy(_.id)
+    val samesCount = results.length - changed.length
+
+    val (newlyAdded, modified) = changed.partition { r =>
+      val encodedName = URLEncoder.encode(r.id, StandardCharsets.UTF_8.name()) + ".png"
+      !Files.exists(targetDir.resolve(encodedName))
+    }
+
+    println(s"[changeTests] total: ${results.length}, sames: $samesCount, newlyAdded: ${newlyAdded.length}, changed: ${modified.length}")
+
+    val copied = ListBuffer[String]()
+
+    println(s"newlyAdded: ${newlyAdded.length}")
+    if (newlyAdded.nonEmpty) {
+      val confirmed = if (autoYes) {
+        true
+      } else {
+        println("[yY] to copy files from new to baseline")
+        val response = io.StdIn.readLine()
+        response != null && response.matches("[yY]")
+      }
+      if (confirmed) {
+        newlyAdded.foreach { item =>
+          if (copyChangeTestScreenshot(newPath, targetDir, item.id)) {
+            copied += item.id
+          }
+        }
+      }
+    }
+
+    println("Changed: " + modified.length)
+    if (modified.nonEmpty) {
+      var continue = true
+      val iter = modified.iterator
+      while (continue && iter.hasNext) {
+        val item = iter.next()
+        val response = if (autoYes) {
+          "y"
+        } else {
+          println(s"changed: ${item.id} [yY] to copy files from new to baseline. [sS] to Skip. Anything else to quit")
+          io.StdIn.readLine()
+        }
+        if (response != null && response.matches("[yY]")) {
+          if (copyChangeTestScreenshot(newPath, targetDir, item.id)) {
+            copied += item.id
+          }
+        } else if (response != null && response.matches("[sS]")) {
+          // do nothing
+        } else {
+          continue = false
+        }
+      }
+    }
+
+    if (copied.nonEmpty) {
+      println("Copied:\n" + copied.mkString("\n"))
+    }
+  }
+
+  private def runCompareUpdate(newPathStr: String, basePathStr: String, autoYes: Boolean): Unit = {
     val baseLine = new BaseLine(newPathStr, basePathStr)
 
     val numBasePassed = baseLine.basePassed.length

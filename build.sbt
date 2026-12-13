@@ -1,7 +1,7 @@
 
 name := "grinder"
 
-version := "1.5.0"
+version := "1.6.0-dev"
 
 scalaVersion := "3.9.0"
 

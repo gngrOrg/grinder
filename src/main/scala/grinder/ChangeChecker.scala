@@ -1,6 +1,7 @@
 package grinder
 
 import better.files._
+import java.nio.file.Paths
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
 import java.util.concurrent.atomic.AtomicInteger
@@ -11,10 +12,29 @@ import org.openqa.selenium.firefox.FirefoxDriver
 import scala.collection.mutable
 import scala.util.control.NonFatal
 
-case class ChangeTestResult(id: String, change: Boolean)
+case class ChangeTestResult(id: String, change: Boolean, missingBaseline: Boolean = false)
 
 class ChangeChecker(args: Seq[String], options: Map[String, String]) {
-  private[grinder] def resourceDir: File = File(s"${grinder.Boot.UserDir}/changeTests/")
+  private[grinder] def resourceDir: File = {
+    val configuredOpt = options.get("changeTestsDir")
+      .orElse(options.get("change-tests-dir"))
+      .map(_.trim)
+      .filter(_.nonEmpty)
+
+    configuredOpt match {
+      case Some(dir) =>
+        val resolved = if (dir.startsWith("~/")) {
+          Paths.get(System.getProperty("user.home"), dir.substring(2)).normalize()
+        } else {
+          val p = Paths.get(dir)
+          if (p.isAbsolute) p.normalize()
+          else Paths.get(grinder.Boot.UserDir, dir).normalize()
+        }
+        File(resolved)
+      case None =>
+        File(s"${grinder.Boot.UserDir}/changeTests/")
+    }
+  }
   private val urlBase = s"localhost:8000//changeTests"
 
   val reportBaseDir: java.nio.file.Path = ReportConfig.resolveReportBaseDir(options)
@@ -26,6 +46,7 @@ class ChangeChecker(args: Seq[String], options: Map[String, String]) {
   private val nameFilterOpt = options.get("nameFilter").map(_.trim).filter(_.nonEmpty)
 
   private val quitOnChange = options.isDefinedAt("quitOnChange")
+  private[grinder] val failOnChange: Boolean = options.isDefinedAt("failOnChange") || options.isDefinedAt("fail-on-change")
   private val failureScale = options.get("failureScale")
     .map(_.trim)
     .filter(_.nonEmpty)
@@ -34,7 +55,13 @@ class ChangeChecker(args: Seq[String], options: Map[String, String]) {
   private[grinder] val queueSize: Int = Grinder.parseQueueSize(options)
   val browserName = args(0)
   private[grinder] val windows: Int = Grinder.parseWindows(options, browserName)
+  private[grinder] val keepAlive: Boolean = Grinder.parseKeepAlive(options, browserName)
   val profileDirOpt = GngrDriver.extractProfileDir(options)
+
+  @volatile private var lastResultsVar: Seq[ChangeTestResult] = Seq.empty
+
+  def lastResults: Seq[ChangeTestResult] = lastResultsVar
+  def changedResults: Seq[ChangeTestResult] = lastResultsVar.filter(_.change)
 
   lazy val driver: WebDriver & TakesScreenshot = browserName match {
     case "gngr" => {
@@ -53,6 +80,14 @@ class ChangeChecker(args: Seq[String], options: Map[String, String]) {
   }
 
   def run(): Unit = {
+    lastResultsVar = Seq.empty
+
+    val baseResourceDir = resourceDir
+    val testsDir = baseResourceDir / "tests"
+    if (!testsDir.isDirectory) {
+      throw new InvalidConfigurationException(s"Change tests directory not found: ${testsDir.path.toAbsolutePath}")
+    }
+
     val runPaths = reportRunPaths
     println(s"Reports and screenshots will be written to: ${runPaths.runDir}")
 
@@ -66,9 +101,8 @@ class ChangeChecker(args: Seq[String], options: Map[String, String]) {
     var results = Seq[ChangeTestResult]()
     val startDate = LocalDate.now()
 
-    val baseResourceDir = resourceDir
     val testCases =
-      (baseResourceDir / "tests")
+      testsDir
         .collectChildren(c => (!c.isDirectory) && (c.name.endsWith("html") || c.name.endsWith("xht")))(using File.VisitOptions.follow)
         .toList
 
@@ -189,9 +223,10 @@ class ChangeChecker(args: Seq[String], options: Map[String, String]) {
                           }
                         }
 
-                        val same = req.refFile.exists() &&
+                        val refExists = req.refFile.exists()
+                        val same = refExists &&
                           GrinderUtil.isScreenShotSame(req.testFile, req.refFile, failureScale, req.testBytesOpt, None)
-                        val result = ChangeTestResult(req.test, !same)
+                        val result = ChangeTestResult(req.test, !same, missingBaseline = !refExists)
                         results +:= result
                         if (same) {
                           sames += 1
@@ -294,7 +329,7 @@ class ChangeChecker(args: Seq[String], options: Map[String, String]) {
         openWindows.foreach(w => try w.close() catch { case NonFatal(_) => })
       }
     } finally {
-      session.quit()
+      if (keepAlive) session.closeSession() else session.quit()
     }
 
     printStats()
@@ -302,8 +337,19 @@ class ChangeChecker(args: Seq[String], options: Map[String, String]) {
     def printStats() = {
       import com.google.gson.{GsonBuilder, JsonArray, JsonObject}
 
+      val sortedResults = results.sortBy(_.id)
+      lastResultsVar = sortedResults
+
       println("Changes : " + changes)
       println("Sames: " + sames)
+      val changed = sortedResults.filter(_.change)
+      if (changed.nonEmpty) {
+        println("Changed tests:")
+        changed.foreach { r =>
+          val tag = if (r.missingBaseline) " (missing baseline)" else ""
+          println(s"  ${r.id}$tag")
+        }
+      }
 
       val metaObj = new JsonObject()
       metaObj.addProperty("browser", browserName)
@@ -311,7 +357,7 @@ class ChangeChecker(args: Seq[String], options: Map[String, String]) {
       metaObj.addProperty("timeTaken", java.lang.Long.valueOf(timer.getConsumedTime))
 
       val resultsArr = new JsonArray()
-      results.sortBy(_.id).foreach { r =>
+      sortedResults.foreach { r =>
         val itemObj = new JsonObject()
         itemObj.addProperty("id", r.id)
         itemObj.addProperty("change", java.lang.Boolean.valueOf(r.change))

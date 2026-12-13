@@ -1027,6 +1027,140 @@ class GrinderTest extends AnyFunSpec with Matchers {
         output should include("--yes, --all")
       }
     }
+
+    it("should update newlyAdded and selected changed screenshots for change-tests interactively") {
+      import java.io.{ByteArrayOutputStream, PrintStream, StringReader}
+      import java.net.URLEncoder
+      import java.nio.file.Files
+
+      val tempDir = Files.createTempDirectory("grinder-changetests-update-interactive")
+      try {
+        val baseDir = tempDir.resolve("changeTests")
+        val baseShots = baseDir.resolve("screenshot")
+        val newDir = tempDir.resolve("new-run")
+        val newShots = newDir.resolve("screenshots")
+        Files.createDirectories(baseShots)
+        Files.createDirectories(newShots)
+
+        val addedId = "294/test-294.html"
+        val changedAcceptId = "layer-test.html"
+        val changedSkipId = "testBgSize.html"
+        val changedQuitId = "z-after-quit.html"
+        val sameId = "same.html"
+
+        def encName(id: String): String = URLEncoder.encode(id, "UTF-8") + ".png"
+
+        Files.write(baseShots.resolve(encName(changedAcceptId)), "old-accept".getBytes("UTF-8"))
+        Files.write(baseShots.resolve(encName(changedSkipId)), "old-skip".getBytes("UTF-8"))
+        Files.write(baseShots.resolve(encName(changedQuitId)), "old-quit".getBytes("UTF-8"))
+        Files.write(baseShots.resolve(encName(sameId)), "old-same".getBytes("UTF-8"))
+
+        Files.write(newShots.resolve(encName(addedId)), "new-added".getBytes("UTF-8"))
+        Files.write(newShots.resolve(encName(changedAcceptId)), "new-accept".getBytes("UTF-8"))
+        Files.write(newShots.resolve(encName(changedSkipId)), "new-skip".getBytes("UTF-8"))
+        Files.write(newShots.resolve(encName(changedQuitId)), "new-quit".getBytes("UTF-8"))
+        Files.write(newShots.resolve(encName(sameId)), "new-same".getBytes("UTF-8"))
+
+        val newJson =
+          s"""{
+             |  "change-tests": {
+             |    "results": [
+             |      {"id": "$addedId", "change": true},
+             |      {"id": "$changedAcceptId", "change": true},
+             |      {"id": "$changedSkipId", "change": true},
+             |      {"id": "$changedQuitId", "change": true},
+             |      {"id": "$sameId", "change": false}
+             |    ]
+             |  }
+             |}""".stripMargin
+        Files.writeString(newDir.resolve("results.json"), newJson)
+
+        val outBytes = new ByteArrayOutputStream()
+        val outStream = new PrintStream(outBytes, true, "UTF-8")
+        try {
+          scala.Console.withOut(outStream) {
+            scala.Console.withIn(new StringReader("y\ny\ns\nq\n")) {
+              UpdateBaseLine.update(Array(newDir.toString, baseDir.toString))
+            }
+          }
+        } finally {
+          outStream.close()
+        }
+
+        val output = outBytes.toString("UTF-8")
+        output should include("newlyAdded: 1")
+        output should include("Changed: 3")
+        new String(Files.readAllBytes(baseShots.resolve(encName(addedId))), "UTF-8") should be("new-added")
+        new String(Files.readAllBytes(baseShots.resolve(encName(changedAcceptId))), "UTF-8") should be("new-accept")
+        new String(Files.readAllBytes(baseShots.resolve(encName(changedSkipId))), "UTF-8") should be("old-skip")
+        new String(Files.readAllBytes(baseShots.resolve(encName(changedQuitId))), "UTF-8") should be("old-quit")
+        new String(Files.readAllBytes(baseShots.resolve(encName(sameId))), "UTF-8") should be("old-same")
+      } finally {
+        better.files.File(tempDir).delete()
+      }
+    }
+
+    it("should update all change-tests screenshots non-interactively with --yes and --all") {
+      import java.io.{ByteArrayOutputStream, PrintStream, StringReader}
+      import java.net.URLEncoder
+      import java.nio.file.Files
+
+      Seq(("--yes", false), ("--all", true)).foreach { case (flag, passScreenshotDirDirectly) =>
+        val tempDir = Files.createTempDirectory(s"grinder-changetests-auto-${flag.stripPrefix("--")}")
+        try {
+          val baseDir = tempDir.resolve("changeTests")
+          val baseShots = baseDir.resolve("screenshot")
+          val newDir = tempDir.resolve("new-run")
+          val newShots = newDir.resolve("screenshots")
+          Files.createDirectories(baseShots)
+          Files.createDirectories(newShots)
+
+          val addedId = "nested/added.html"
+          val changedId = "modified.html"
+          val sameId = "unchanged.html"
+
+          def encName(id: String): String = URLEncoder.encode(id, "UTF-8") + ".png"
+
+          Files.write(baseShots.resolve(encName(changedId)), "old-mod".getBytes("UTF-8"))
+          Files.write(baseShots.resolve(encName(sameId)), "old-same".getBytes("UTF-8"))
+
+          Files.write(newShots.resolve(encName(addedId)), "new-added".getBytes("UTF-8"))
+          Files.write(newShots.resolve(encName(changedId)), "new-mod".getBytes("UTF-8"))
+          Files.write(newShots.resolve(encName(sameId)), "new-same".getBytes("UTF-8"))
+
+          val newJson =
+            s"""{
+               |  "change-tests": {
+               |    "results": [
+               |      {"id": "$addedId", "change": true},
+               |      {"id": "$changedId", "change": true},
+               |      {"id": "$sameId", "change": false}
+               |    ]
+               |  }
+               |}""".stripMargin
+          Files.writeString(newDir.resolve("results.json"), newJson)
+
+          val targetArg = if (passScreenshotDirDirectly) baseShots.toString else baseDir.toString
+          val outBytes = new ByteArrayOutputStream()
+          val outStream = new PrintStream(outBytes, true, "UTF-8")
+          try {
+            scala.Console.withOut(outStream) {
+              scala.Console.withIn(new StringReader("")) {
+                UpdateBaseLine.update(Array(newDir.toString, targetArg, flag))
+              }
+            }
+          } finally {
+            outStream.close()
+          }
+
+          new String(Files.readAllBytes(baseShots.resolve(encName(addedId))), "UTF-8") should be("new-added")
+          new String(Files.readAllBytes(baseShots.resolve(encName(changedId))), "UTF-8") should be("new-mod")
+          new String(Files.readAllBytes(baseShots.resolve(encName(sameId))), "UTF-8") should be("old-same")
+        } finally {
+          better.files.File(tempDir).delete()
+        }
+      }
+    }
   }
 
   describe("FileUtils") {
@@ -1089,6 +1223,9 @@ class GrinderTest extends AnyFunSpec with Matchers {
         output should include("--failureScale")
         output should include("--queue-size")
         output should include("--windows")
+        output should include("--keepAlive")
+        output should include("--changeTestsDir")
+        output should include("--failOnChange")
         output should include("--quitOnRegress")
         output should include("--quitOnChange")
       }
@@ -1106,15 +1243,19 @@ class GrinderTest extends AnyFunSpec with Matchers {
         compareOut should include("--failureScale")
         compareOut should include("--queue-size")
         compareOut should include("--windows")
+        compareOut should include("--keepAlive")
         compareOut should include("--quitOnRegress")
 
         val checkChangeOut = captureStdout(Boot.checkChange(args))
         checkChangeOut should include("Usage: checkChange")
+        checkChangeOut should include("--changeTestsDir")
         checkChangeOut should include("--nameFilter")
         checkChangeOut should include("--failureScale")
         checkChangeOut should include("--queue-size")
         checkChangeOut should include("--windows")
+        checkChangeOut should include("--keepAlive")
         checkChangeOut should include("--quitOnChange")
+        checkChangeOut should include("--failOnChange")
 
         val benchmarkOut = captureStdout(Boot.benchmark(args))
         benchmarkOut should include("Usage: benchmark")
@@ -1946,6 +2087,28 @@ class GrinderTest extends AnyFunSpec with Matchers {
     }
   }
 
+  describe("KeepAlive Option Parsing") {
+    it("should allow --keepAlive and --keep-alive for gngr and reject them for firefox") {
+      new Grinder(Seq("gngr", "test-key"), Map.empty).keepAlive should be(false)
+      new Grinder(Seq("gngr", "test-key"), Map("keepAlive" -> "")).keepAlive should be(true)
+      new Grinder(Seq("gngr", "test-key"), Map("keep-alive" -> "")).keepAlive should be(true)
+
+      new ChangeChecker(Seq("gngr", "test-key"), Map.empty).keepAlive should be(false)
+      new ChangeChecker(Seq("gngr", "test-key"), Map("keepAlive" -> "")).keepAlive should be(true)
+      new ChangeChecker(Seq("gngr", "test-key"), Map("keep-alive" -> "")).keepAlive should be(true)
+
+      val ffEx1 = intercept[InvalidConfigurationException] {
+        new Grinder(Seq("firefox"), Map("keepAlive" -> ""))
+      }
+      ffEx1.getMessage should include("--keepAlive")
+
+      val ffEx2 = intercept[InvalidConfigurationException] {
+        new ChangeChecker(Seq("firefox"), Map("keep-alive" -> ""))
+      }
+      ffEx2.getMessage should include("--keepAlive")
+    }
+  }
+
   describe("Multi-Window Grinder Pipeline") {
     import java.awt.image.BufferedImage
     import java.io.{ByteArrayOutputStream, PrintStream, StringReader}
@@ -2026,7 +2189,8 @@ class GrinderTest extends AnyFunSpec with Matchers {
 
     def createStubSession(
       onNavigate: (String, String) => Unit = (_, _) => (),
-      onScreenshot: (String, String) => Array[Byte] = (_, _) => makePngBytes(0xff00ff00)
+      onScreenshot: (String, String) => Array[Byte] = (_, _) => makePngBytes(0xff00ff00),
+      onCloseSession: () => Unit = () => ()
     ): (BrowserSession, AtomicInteger, java.util.Set[String], AtomicInteger) = {
       val openedCount = new AtomicInteger(0)
       val closedIds = Collections.newSetFromMap(new ConcurrentHashMap[String, java.lang.Boolean]())
@@ -2053,6 +2217,7 @@ class GrinderTest extends AnyFunSpec with Matchers {
             }
           }
         }
+        override def closeSession(): Unit = onCloseSession()
         def quit(): Unit = {
           quitCount.incrementAndGet()
           ()
@@ -2287,6 +2452,34 @@ class GrinderTest extends AnyFunSpec with Matchers {
         liveNonDaemon should be(empty)
       }
     }
+
+    it("should call closeSession without quit when --keepAlive is set in Grinder") {
+      val pairs = Seq(("k1.xht", "k1-ref.xht"))
+      withTestEnv(pairs) { (tempReportDir, _) =>
+        val greenBytes = makePngBytes(0xff00ff00)
+        val closeSessionCount = new AtomicInteger(0)
+        val (session, _, closedIds, quitCount) = createStubSession(
+          onScreenshot = (_, _) => greenBytes,
+          onCloseSession = () => {
+            closeSessionCount.incrementAndGet()
+            ()
+          }
+        )
+
+        val grinder = new Grinder(
+          Seq("gngr", "test-key"),
+          Map("reportDir" -> tempReportDir.toString, "keepAlive" -> "")
+        ) {
+          override private[grinder] lazy val browserSession: BrowserSession = session
+        }
+
+        grinder.run()
+
+        closedIds.asScala should be(Set("0"))
+        closeSessionCount.get() should be(1)
+        quitCount.get() should be(0)
+      }
+    }
   }
 
   describe("Multi-Window ChangeChecker Pipeline") {
@@ -2347,7 +2540,8 @@ class GrinderTest extends AnyFunSpec with Matchers {
 
     def createStubSession(
       onNavigate: (String, String) => Unit = (_, _) => (),
-      onScreenshot: (String, String) => Array[Byte] = (_, _) => makePngBytes(0xff00ff00)
+      onScreenshot: (String, String) => Array[Byte] = (_, _) => makePngBytes(0xff00ff00),
+      onCloseSession: () => Unit = () => ()
     ): (BrowserSession, AtomicInteger, java.util.Set[String], AtomicInteger) = {
       val openedCount = new AtomicInteger(0)
       val closedIds = Collections.newSetFromMap(new ConcurrentHashMap[String, java.lang.Boolean]())
@@ -2374,6 +2568,7 @@ class GrinderTest extends AnyFunSpec with Matchers {
             }
           }
         }
+        override def closeSession(): Unit = onCloseSession()
         def quit(): Unit = {
           quitCount.incrementAndGet()
           ()
@@ -2515,6 +2710,94 @@ class GrinderTest extends AnyFunSpec with Matchers {
           t.isAlive && !t.isDaemon
         }
         liveNonDaemon should be(empty)
+      }
+    }
+
+    it("should resolve --changeTestsDir (including symlinks), fail when tests dir is missing, report missing baselines, and honor --keepAlive") {
+      val greenBytes = makePngBytes(0xff00ff00)
+      val redBytes = makePngBytes(0xffff0000)
+      val tempDir = Files.createTempDirectory("grinder-changechecker-opts-test")
+      try {
+        val targetDir = tempDir.resolve("real-changeTests")
+        val testsDir = targetDir.resolve("tests")
+        val nestedDir = testsDir.resolve("nested")
+        val refShotsDir = targetDir.resolve("screenshot")
+        val reportDir = tempDir.resolve("reports")
+        Files.createDirectories(nestedDir)
+        Files.createDirectories(refShotsDir)
+        Files.createDirectories(reportDir)
+
+        Files.writeString(testsDir.resolve("same.html"), "<html>same</html>")
+        Files.writeString(testsDir.resolve("changed.html"), "<html>changed</html>")
+        Files.writeString(nestedDir.resolve("new-test.html"), "<html>new</html>")
+
+        Files.write(refShotsDir.resolve(URLEncoder.encode("same.html", "UTF-8") + ".png"), greenBytes)
+        Files.write(refShotsDir.resolve(URLEncoder.encode("changed.html", "UTF-8") + ".png"), greenBytes)
+
+        val linkDir = tempDir.resolve("linked-changeTests")
+        Files.createSymbolicLink(linkDir, targetDir)
+
+        val closeSessionCount = new AtomicInteger(0)
+        val (session, _, closedIds, quitCount) = createStubSession(
+          onScreenshot = (_, url) => if (url.endsWith("/changed.html")) redBytes else greenBytes,
+          onCloseSession = () => {
+            closeSessionCount.incrementAndGet()
+            ()
+          }
+        )
+
+        val checker = new ChangeChecker(
+          Seq("gngr", "test-key"),
+          Map(
+            "changeTestsDir" -> linkDir.toString,
+            "reportDir" -> reportDir.toString,
+            "keepAlive" -> "",
+            "failOnChange" -> ""
+          )
+        ) {
+          override private[grinder] lazy val browserSession: BrowserSession = session
+        }
+
+        checker.failOnChange should be(true)
+        new ChangeChecker(Seq("gngr", "test-key"), Map("change-tests-dir" -> targetDir.toString, "fail-on-change" -> ""))
+          .failOnChange should be(true)
+
+        val outBytes = new ByteArrayOutputStream()
+        val outStream = new PrintStream(outBytes, true, "UTF-8")
+        try {
+          scala.Console.withOut(outStream) {
+            checker.run()
+          }
+        } finally {
+          outStream.close()
+        }
+
+        val output = outBytes.toString("UTF-8")
+        output should include("Changed tests:")
+        output should include("changed.html")
+        output should include("nested/new-test.html (missing baseline)")
+
+        checker.changedResults should be(Seq(
+          ChangeTestResult("changed.html", change = true, missingBaseline = false),
+          ChangeTestResult("nested/new-test.html", change = true, missingBaseline = true)
+        ))
+        closedIds.asScala should be(Set("0"))
+        closeSessionCount.get() should be(1)
+        quitCount.get() should be(0)
+
+        val missingDir = tempDir.resolve("missing-changeTests")
+        val missingChecker = new ChangeChecker(
+          Seq("gngr", "test-key"),
+          Map("changeTestsDir" -> missingDir.toString, "reportDir" -> reportDir.toString)
+        ) {
+          override private[grinder] lazy val browserSession: BrowserSession = session
+        }
+        val ex = intercept[InvalidConfigurationException] {
+          missingChecker.run()
+        }
+        ex.getMessage should include("Change tests directory not found")
+      } finally {
+        better.files.File(tempDir).delete()
       }
     }
   }

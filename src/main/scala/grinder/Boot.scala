@@ -14,8 +14,8 @@ object Boot {
   def printHelp(): Unit = {
     println("Please provide a command:")
     println("  prepare [inputDir] [--inputDir=<path>|--input-dir=<path>]")
-    println("  compare <browserName> [key] [--key=<key>] [--profileDir=<path>|--profile=<name>] [--reportDir=<path>|--report-dir=<path>] [--baseLine=<path>] [--hrefFilter=<substring>] [--failureScale=<number>] [--queue-size=<n>] [--windows=<n>] [--quitOnRegress]")
-    println("  checkChange <browserName> [key] [--key=<key>] [--profileDir=<path>|--profile=<name>] [--reportDir=<path>|--report-dir=<path>] [--nameFilter=<substring>] [--failureScale=<number>] [--queue-size=<n>] [--windows=<n>] [--quitOnChange]")
+    println("  compare <browserName> [key] [--key=<key>] [--profileDir=<path>|--profile=<name>] [--reportDir=<path>|--report-dir=<path>] [--baseLine=<path>] [--hrefFilter=<substring>] [--failureScale=<number>] [--queue-size=<n>] [--windows=<n>] [--keepAlive] [--quitOnRegress]")
+    println("  checkChange <browserName> [key] [--key=<key>] [--profileDir=<path>|--profile=<name>] [--reportDir=<path>|--report-dir=<path>] [--changeTestsDir=<path>] [--nameFilter=<substring>] [--failureScale=<number>] [--queue-size=<n>] [--windows=<n>] [--keepAlive] [--quitOnChange] [--failOnChange]")
     println("  checkBase <newDir> <baseDir>")
     println("  updateBase <newDir> <baseDir> [--yes|--all]")
     println("  benchmark <url> --key=<key> [--profileDir=<path>|--profile=<name>]")
@@ -43,6 +43,7 @@ object Boot {
     println("  --failureScale=<number>   Scale factor (default: 1.0) for pixel-difference failure threshold")
     println("  --queue-size=<n>          Max queued comparison tasks (default: 4)")
     println("  --windows=<n>             Number of concurrent gngr windows (default: 1; gngr only)")
+    println("  --keepAlive               Keep gngr running after finishing (close session without QUIT; gngr only)")
     println("  --quitOnRegress           Stop immediately when a regression against --baseLine is found")
   }
 
@@ -56,11 +57,14 @@ object Boot {
     println("  --profile=<name>          Profile name under ~/.gngr/ (or path)")
     println("  --reportDir=<path>        Report output directory (default: ./grinder-report/)")
     println("  --report-dir=<path>       Alias for --reportDir")
+    println("  --changeTestsDir=<path>   Path to changeTests directory (also --change-tests-dir; default: ./changeTests)")
     println("  --nameFilter=<substring>  Only run tests whose filename contains <substring>")
     println("  --failureScale=<number>   Scale factor (default: 1.0) for pixel-difference failure threshold")
     println("  --queue-size=<n>          Max queued comparison tasks (default: 4)")
     println("  --windows=<n>             Number of concurrent gngr windows (default: 1; gngr only)")
+    println("  --keepAlive               Keep gngr running after finishing (close session without QUIT; gngr only)")
     println("  --quitOnChange            Stop immediately when a visual change is detected")
+    println("  --failOnChange            Exit with status 1 if any visual change is detected (also --fail-on-change)")
   }
 
   /** Prints usage help for the `benchmark` command. */
@@ -106,7 +110,11 @@ object Boot {
           System.exit(1)
       }
     } catch {
-      case te: TestException => println(te.summary)
+      case qre: QuitRequestedException =>
+        println(qre.summary)
+      case te: TestException =>
+        println(te.summary)
+        System.exit(1)
     }
   }
 
@@ -149,8 +157,20 @@ object Boot {
       printCheckChangeHelp()
     } else {
       val changeTestChecker = new ChangeChecker(argsRem, optionsMap)
-      changeTestChecker.run()
-      println("Run finished!")
+      var quitEarly = false
+      try {
+        changeTestChecker.run()
+      } catch {
+        case qre: QuitRequestedException =>
+          quitEarly = true
+          println(qre.summary)
+      }
+      if (changeTestChecker.failOnChange && changeTestChecker.changedResults.nonEmpty) {
+        System.exit(1)
+      }
+      if (!quitEarly) {
+        println("Run finished!")
+      }
     }
   }
 

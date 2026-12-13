@@ -55,6 +55,16 @@ object Grinder {
         }
     }
   }
+
+  private[grinder] def parseKeepAlive(options: Map[String, String], browserName: String): Boolean = {
+    val enabled = options.isDefinedAt("keepAlive") || options.isDefinedAt("keep-alive")
+    if (enabled && browserName != "gngr") {
+      throw new InvalidConfigurationException(
+        s"--keepAlive is only supported for browser 'gngr', got '$browserName'"
+      )
+    }
+    enabled
+  }
 }
 
 class Grinder(args: Seq[String], options: Map[String, String]) {
@@ -89,6 +99,7 @@ class Grinder(args: Seq[String], options: Map[String, String]) {
   private[grinder] val queueSize: Int = Grinder.parseQueueSize(options)
   val browserName = args(0)
   private[grinder] val windows: Int = Grinder.parseWindows(options, browserName)
+  private[grinder] val keepAlive: Boolean = Grinder.parseKeepAlive(options, browserName)
   val profileDirOpt = GngrDriver.extractProfileDir(options)
 
   lazy val driver: WebDriver & TakesScreenshot = browserName match {
@@ -374,7 +385,7 @@ class Grinder(args: Seq[String], options: Map[String, String]) {
         openWindows.foreach(w => try w.close() catch { case NonFatal(_) => })
       }
     } finally {
-      session.quit()
+      if (keepAlive) session.closeSession() else session.quit()
     }
 
     printStats()

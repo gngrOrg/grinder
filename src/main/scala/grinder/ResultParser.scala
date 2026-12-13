@@ -6,11 +6,26 @@ import com.google.gson.{GsonBuilder, JsonObject, JsonParser}
 
 object ResultParser {
   case class TestResult(pass: Boolean, id: String)
+  case class ChangeResult(change: Boolean, id: String)
 
   private def json(path: Path): JsonObject = {
     val resultPath = path.resolve("results.json")
     val str = new String(Files.readAllBytes(resultPath), StandardCharsets.UTF_8)
     new JsonParser().parse(str).getAsJsonObject
+  }
+
+  def isChangeTestResults(path: Path): Boolean = {
+    val myJSON = json(path)
+    myJSON.has("change-tests") && !myJSON.has("css21-reftests")
+  }
+
+  def getChangeResults(path: Path): Array[ChangeResult] = {
+    val myJSON = json(path)
+    val resultsArr = myJSON.getAsJsonObject("change-tests").getAsJsonArray("results")
+    Array.tabulate(resultsArr.size()) { i =>
+      val obj = resultsArr.get(i).getAsJsonObject
+      ChangeResult(obj.get("change").getAsBoolean, obj.get("id").getAsString)
+    }
   }
 
   def getResults(path: Path): Array[TestResult] = {

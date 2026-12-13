@@ -15,6 +15,7 @@ trait BrowserWindow {
 
 trait BrowserSession {
   def openWindows(count: Int): Seq[BrowserWindow]
+  def closeSession(): Unit = quit()
   def quit(): Unit
 }
 
@@ -35,6 +36,8 @@ class GngrBrowserSession(val client: GngrClient) extends BrowserSession {
         throw t
     }
   }
+
+  override def closeSession(): Unit = client.closeSession()
 
   def quit(): Unit = client.quit()
 }

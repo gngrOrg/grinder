@@ -48,6 +48,8 @@ When running with `gngr`, you need to set it up first:
 Additional options for `compare`:
    * `--hrefFilter=<substring>`: Only run tests whose `href` contains `<substring>`.
    * `--failureScale=<number>`: Scale factor (default `1.0`) for the pixel-difference failure threshold (`25 * failureScale` differing pixels).
+   * `--windows=<n>`: Number of concurrent `gngr` windows (default `1`; `gngr` only).
+   * `--keepAlive`: Keep `gngr` running after finishing (closes the Grinder session without sending `QUIT`; `gngr` only).
    * `--quitOnRegress`: Stop the test run immediately when a regression against `--baseLine` is encountered.
 
 
@@ -65,9 +67,13 @@ Options for `checkChange`:
    * `--key=<auth-key>`: Auth key for `gngr` (alternative to the positional key argument).
    * `--profileDir=<path>` / `--profile=<name>`: Profile directory or name under `~/.gngr/`.
    * `--reportDir=<path>` / `--report-dir=<path>`: Report output directory (default `$PWD/grinder-report/`).
+   * `--changeTestsDir=<path>` / `--change-tests-dir=<path>`: Directory containing `tests/` and `screenshot/` (default `./changeTests/`).
    * `--nameFilter=<substring>`: Only run tests whose filename contains `<substring>`.
    * `--failureScale=<number>`: Scale factor (default `1.0`) for the pixel-difference failure threshold.
+   * `--windows=<n>`: Number of concurrent `gngr` windows (default `1`; `gngr` only).
+   * `--keepAlive`: Keep `gngr` running after finishing (closes the Grinder session without sending `QUIT`; `gngr` only).
    * `--quitOnChange`: Stop the run immediately when a visual change is detected.
+   * `--failOnChange` / `--fail-on-change`: Exit with status `1` if any visual change is detected.
 
 
 ## Benchmarking
@@ -95,13 +101,13 @@ sbt "run checkBase <newDir> <baseDir>"
 
 This compares `<newDir>/results.json` against `<baseDir>/results.json`, prints the count and test IDs of all `progressions` and `regressions`, and exits with status code `1` if one or more regressions are found (and `0` otherwise).
 
-To update an existing baseline directory from the results of a newer test run:
+To update an existing baseline directory from the results of a newer test run (`compare` or `checkChange`):
 
 ```
 sbt "run updateBase <newDir> <baseDir>"
 ```
 
-This compares `<newDir>/results.json` against `<baseDir>/results.json`, prompts you to accept `newlyAdded`, `progressions`, and individual `regressions`, copies the accepted screenshots (handling URL-encoded filenames) into `<baseDir>`, and updates `<baseDir>/results.json`.
+For `compare` runs, this compares `<newDir>/results.json` against `<baseDir>/results.json`, prompts you to accept `newlyAdded`, `progressions`, and individual `regressions`, copies the accepted screenshots (handling URL-encoded filenames) into `<baseDir>`, and updates `<baseDir>/results.json`. For `checkChange` runs (where `results.json` has `"change-tests"`), it prompts you to accept `newlyAdded` and individual `changed` screenshots and copies them into `<baseDir>/screenshot/` (or `<baseDir>` if it already ends with `screenshot`).
 
 To accept and apply all changes non-interactively without prompting, pass `--yes` or `--all`:
 

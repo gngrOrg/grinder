@@ -51,10 +51,24 @@ form { display: inline-block}
   padding: .3em;
 }
 
+#details figure.shot {
+  display: inline-block;
+  width: 49%;
+  margin: 2px;
+  vertical-align: top;
+}
+
+#details figure.shot figcaption {
+  font-size: 0.9em;
+  color: #555;
+  margin-bottom: 2px;
+  word-break: break-all;
+}
+
 #details img {
   border: 1px dotted lightgrey;
-  width: 49%;
-  margin: 1px;
+  width: 100%;
+  margin: 0;
 }
 
 #details .flag {
@@ -70,31 +84,68 @@ form { display: inline-block}
 
 </style>
 <script>
-function getData(type, url, callback) {
-  var xhr = new XMLHttpRequest();
-  xhr.addEventListener("load", function() {
-    callback(xhr);
-  });
-  xhr.responseType = type;
-  xhr.open("GET", url);
-  xhr.send();
+async function getData(type, url, callback) {
+  let result = null;
+  try {
+    const res = await fetch(url);
+    if (res.ok) {
+      if (type === "json") {
+        result = await res.json();
+      } else if (type === "document") {
+        const text = await res.text();
+        result = new DOMParser().parseFromString(text, "text/xml");
+      } else {
+        result = await res.text();
+      }
+    }
+  } catch (err) {
+    result = await new Promise((resolve) => {
+      var xhr = new XMLHttpRequest();
+      xhr.responseType = type;
+      xhr.onload = function() {
+        if (xhr.status === 200 || xhr.status === 0) {
+          resolve(type === "document" ? xhr.responseXML : xhr.response);
+        } else {
+          resolve(null);
+        }
+      };
+      xhr.onerror = function() {
+        resolve(null);
+      };
+      xhr.open("GET", url);
+      xhr.send();
+    });
+  }
+
+  if (typeof callback === "function") {
+    callback({ response: result, responseXML: result });
+  }
+  return result;
 }
 </script>
 
 <script>
-  function formSubmitted(f) {
-    NodeList.prototype.forEach = Array.prototype.forEach; 
+  async function formSubmitted(f) {
+    if (window.event) {
+      window.event.preventDefault();
+    }
+    NodeList.prototype.forEach = Array.prototype.forEach;
     NodeList.prototype.map = Array.prototype.map;
     document.querySelectorAll(".list ol").forEach((e) => e.innerHTML = "Loading...");
 
     var path1 = f.path1.value.trim();
+    var path2 = f.path2 ? f.path2.value.trim() : "";
     if (!path1) { path1 = "."; }
     var p1Prefix = (path1 === "." ? "" : path1.replace(/\/$/, "") + "/");
 
-    getData("json", p1Prefix + "results.json", function(data1) {
+    try {
+      const data1 = await getData("json", p1Prefix + "results.json");
       document.querySelectorAll(".list ol").forEach((e) => e.innerHTML = "");
-      report(path1, data1.response);
-    });
+      report(path1, path2, data1);
+    } catch (err) {
+      console.error("Error loading report data:", err);
+      document.querySelectorAll(".list ol").forEach((e) => e.innerHTML = "Error loading data");
+    }
 
     return false;
   }
@@ -115,10 +166,44 @@ function getData(type, url, callback) {
     return encodeURIComponent(encodeURIComponent(str));
   }
 
+  function escapeHtml(str) {
+    return String(str)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function onImgError(img) {
+    var remaining = img.dataset.fallbacks ? img.dataset.fallbacks.split("|").filter(Boolean) : [];
+    if (remaining.length > 0) {
+      var nextSrc = remaining.shift();
+      img.dataset.fallbacks = remaining.join("|");
+      img.src = nextSrc;
+    } else {
+      img.onerror = null;
+      var fig = img.closest("figure");
+      var cap = fig ? fig.querySelector("figcaption") : null;
+      if (cap && !cap.dataset.missingMarked) {
+        cap.dataset.missingMarked = "1";
+        cap.textContent += " (not found)";
+      }
+    }
+  }
+
   function mkScreenshot(i) {
-    var p = i.path ? (i.path.endsWith("/") ? i.path : i.path + "/") : "";
+    var p = (!i.path || i.path === ".") ? "" : (i.path.endsWith("/") ? i.path : i.path + "/");
     var enc = safeEncode(i.id);
-    return `<a title="${p + i.id}" href="${"changeTests/tests/" + i.id}"><img src="${p}screenshots/${enc}.png" onerror="if(!this.dataset.fallback){this.dataset.fallback=1;this.src='${p}screenshot/${enc}.png';}" /></a>`;
+    var candidates = i.type === "baseline"
+      ? [p + "screenshot/" + enc + ".png", p + "screenshots/" + enc + ".png", p + enc + ".png"]
+      : [p + "screenshots/" + enc + ".png", p + "screenshot/" + enc + ".png", p + enc + ".png"];
+    var primary = candidates[0];
+    var fallbacks = candidates.slice(1).join("|");
+    var label = i.type ? i.type : "screenshot";
+    var caption = label + ": " + p + i.id;
+    var safeCaption = escapeHtml(caption);
+    var safeHref = escapeHtml("/changeTests/tests/" + i.id);
+    return `<figure class="shot"><figcaption>${safeCaption}</figcaption><a target="_blank" title="${safeCaption}" href="${safeHref}"><img title="${safeCaption}" alt="${escapeHtml(label)}" src="${escapeHtml(primary)}" data-fallbacks="${escapeHtml(fallbacks)}" onerror="onImgError(this)" /></a></figure>`;
   }
 
   function showDetails(imgs) {
@@ -134,28 +219,39 @@ function getData(type, url, callback) {
     e.classList.add("selected");
   }
 
-  function report(path1, data) {
+  function report(path1, path2, data) {
     var dataRes = (data && data["change-tests"] && data["change-tests"].results) ? data["change-tests"].results : [];
+    var changesEl = document.getElementById("changes");
+    var samesEl = document.getElementById("sames");
+    var changesFrag = document.createDocumentFragment();
+    var samesFrag = document.createDocumentFragment();
+
     dataRes.forEach(function(dr) {
       var e = document.createElement("li");
-      e.innerHTML = dr.id;
+      e.textContent = dr.id;
       e.onclick = () => {
-        showDetails([
-          {path: path1, id: dr.id}
-        ]);
+        var imgs = [{path: path1, id: dr.id, type: "actual"}];
+        if (path2) {
+          imgs.push({path: path2, id: dr.id, type: "baseline"});
+        }
+        showDetails(imgs);
         selectElem(e);
-      }
+      };
 
-      document.getElementById(dr.change ? "changes" : "sames").appendChild(e);
+      (dr.change ? changesFrag : samesFrag).appendChild(e);
     });
+
+    changesEl.appendChild(changesFrag);
+    samesEl.appendChild(samesFrag);
   }
 </script>
 
 <body>
 <div>
 <h1>Grinder reports</h1>
-<form onsubmit="return formSubmitted(this);">
+<form onsubmit="formSubmitted(this); return false;">
   <input type="text" name="path1" value="data/changeTests/" autofocus/>
+  <input type="text" name="path2" value="/changeTests/"/>
   <input type="submit" />
 </form>
 </div>

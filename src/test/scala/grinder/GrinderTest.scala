@@ -542,6 +542,8 @@ class GrinderTest extends AnyFunSpec with Matchers {
 
         val reportChangesContent = new String(java.nio.file.Files.readAllBytes(reportChangesHtml), "UTF-8")
         reportChangesContent should include("Grinder reports")
+        reportChangesContent should include("""name="path1" value="." """)
+        reportChangesContent should include("""name="path2" value="/changeTests/"""")
       } finally {
         // Cleanup test directory
         better.files.File(tempBase).delete()
@@ -568,6 +570,20 @@ class GrinderTest extends AnyFunSpec with Matchers {
       content should include("new Map()")
       content should include("document.createDocumentFragment()")
       content should not include("baseRes.find(")
+    }
+
+    it("should keep reportChanges.html and resource reportChanges.html in sync with baseline path support") {
+      import java.nio.file.{Files, Paths}
+
+      val rootReportChanges = Files.readAllBytes(Paths.get(Boot.UserDir, "reportChanges.html"))
+      val resourceReportChanges = Files.readAllBytes(Paths.get(Boot.UserDir, "src", "main", "resources", "reportChanges.html"))
+      rootReportChanges should be(resourceReportChanges)
+
+      val content = new String(rootReportChanges, "UTF-8")
+      content should include("""name="path2" value="/changeTests/"""")
+      content should include("/changeTests/tests/")
+      content should include("baseline")
+      content should include("document.createDocumentFragment()")
     }
   }
 

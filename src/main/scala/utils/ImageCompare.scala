@@ -8,8 +8,8 @@ import java.util.{Arrays, LinkedHashMap, Map => JMap}
 import javax.imageio.ImageIO
 
 object GrinderUtil {
-  private val FAILURE_THRESHOLD = 25
-  private val COMPARISION_THRESHOLD = 10
+  private[grinder] val FailureThreshold = 25
+  private[grinder] val ComparisonThreshold = 10
   private val ROWS_PER_BATCH = 50
   private val MAX_CACHE_ENTRIES = 64
 
@@ -54,7 +54,7 @@ object GrinderUtil {
     testBytesOpt: Option[Array[Byte]],
     refBytesOpt: Option[Array[Byte]]
   ): Boolean = {
-    val scaledFailureThreshold = FAILURE_THRESHOLD * failureScale
+    val scaledFailureThreshold = FailureThreshold * failureScale
 
     if (!((testBytesOpt.isDefined || testFile.exists()) && (refBytesOpt.isDefined || refImageFile.exists()))) {
       false
@@ -185,7 +185,7 @@ object GrinderUtil {
   }
 
   private def similar(i1:Int, i2:Int): Boolean = {
-    Math.abs(i1 - i2) < COMPARISION_THRESHOLD
+    Math.abs(i1 - i2) < ComparisonThreshold
   }
 
   private def hasEqualDimensions(testImage: BufferedImage, referenceImage: BufferedImage): Boolean = {

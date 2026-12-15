@@ -17,6 +17,9 @@ case class TestResult(id: String, pass: Boolean)
 object Grinder {
   val DefaultQueueSize: Int = 4
   val DefaultWindows: Int = 1
+  val DefaultViewportWidth: Int = 800
+  val DefaultViewportHeight: Int = 800
+  val DefaultDpi: Int = 96
 
   private[grinder] def parseQueueSize(options: Map[String, String]): Int = {
     options.get("queue-size") match {
@@ -150,7 +153,7 @@ class Grinder(args: Seq[String], options: Map[String, String]) {
       val activeWindows = if (selectedTests.isEmpty) 1 else Math.min(windows, selectedTests.length)
       val openWindows = session.openWindows(activeWindows)
       try {
-        openWindows.foreach(_.setSize(800, 800))
+        openWindows.foreach(_.setSize(Grinder.DefaultViewportWidth, Grinder.DefaultViewportHeight))
 
         val pb = ProgressBar.builder()
           .setTaskName("Test")

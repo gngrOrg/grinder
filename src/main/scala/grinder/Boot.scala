@@ -19,6 +19,7 @@ object Boot {
     println("  checkBase <newDir> <baseDir>")
     println("  updateBase <newDir> <baseDir> [--yes|--all]")
     println("  benchmark <url> --key=<key> [--profileDir=<path>|--profile=<name>]")
+    println("  serve [--host=127.0.0.1] [--port=3010] [--suiteDir=<path>] [--reportDir=<path>] [--baselineDir=<path>] [--testCases=<path>] [--threads=<n>]")
   }
 
   /** Prints usage help for the `prepare` command. */
@@ -76,6 +77,18 @@ object Boot {
     println("  --profile=<name>          Profile name under ~/.gngr/ (or path)")
   }
 
+  /** Prints usage help for the `serve` command. */
+  def printServeHelp(): Unit = {
+    println("Usage: serve [options]")
+    println(s"  --host=<addr>             Bind address (default: ${ServeConfig.DefaultHost})")
+    println(s"  --port=<port>             Listen port (default: ${ServeConfig.DefaultPort}, 0 for ephemeral)")
+    println("  --suiteDir=<path>         Path to test suite directory (also --suite-dir; default: ./nightly-unstable)")
+    println("  --reportDir=<path>        Report directory for baselines and /reports/* (also --report-dir; default: ./grinder-report)")
+    println(s"  --baselineDir=<path>      Checked-in multi-browser baselines directory (also --baseline-dir; default: ./${ServeConfig.DefaultBaselineDirName})")
+    println("  --testCases=<path>        Explicit test-cases.xml path for manifest generation (also --test-cases)")
+    println(s"  --threads=<n>             HTTP worker thread count (default: ${ServeConfig.DefaultThreads})")
+  }
+
   def main(args: Array[String]): Unit = {
     if (args.length < 1) {
       printHelp()
@@ -103,6 +116,7 @@ object Boot {
         case "updateBase" => UpdateBaseLine.update(args.tail)
         case "checkBase" => CheckBaseLine.check(args.tail)
         case "benchmark" => benchmark(args.tail)
+        case "serve" => serve(args.tail)
         case "help" | "--help" | "-h" => printHelp()
         case other =>
           println(s"Unknown command: $other")
@@ -199,6 +213,48 @@ object Boot {
         case None =>
           println("auth key required. specify with --key=xxx")
           printBenchmarkHelp()
+      }
+    }
+  }
+
+  def serve(args: Array[String]): Unit = {
+    val (_, optionsMap) = separateArgsOptions(args)
+    if (optionsMap.contains("help")) {
+      printServeHelp()
+    } else {
+      val config = ServeConfig.fromOptions(optionsMap)
+      val server = new GrinderHttpServer(config)
+      val shutdownLatch = new java.util.concurrent.CountDownLatch(1)
+      val shutdownHook = new Thread(
+        () => {
+          server.stop(1)
+          shutdownLatch.countDown()
+        },
+        "grinder-serve-shutdown"
+      )
+      Runtime.getRuntime.addShutdownHook(shutdownHook)
+      server.start()
+
+      val manifestDesc = config.resolveManifestSource() match {
+        case Some((kind, path)) => s"$path ($kind)"
+        case None               => "not found (will return 404 for /api/manifest.json)"
+      }
+      println(s"Grinder HTTP server listening on ${server.baseUrl}")
+      println(s"  Suite static root : ${config.resolvedSuiteStaticRoot}")
+      println(s"  Report directory  : ${config.reportDir}")
+      println(s"  Baseline directory: ${config.baselineDir}")
+      println(s"  Manifest source   : $manifestDesc")
+      println("Press Ctrl+C to stop.")
+
+      try {
+        shutdownLatch.await()
+      } finally {
+        try {
+          Runtime.getRuntime.removeShutdownHook(shutdownHook)
+        } catch {
+          case _: IllegalStateException =>
+        }
+        server.stop(0)
       }
     }
   }

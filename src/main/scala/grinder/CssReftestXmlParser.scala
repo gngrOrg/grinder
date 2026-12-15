@@ -19,12 +19,11 @@ class CssReftestXmlParser {
     }
   }
 
-  def parse(reftestXmlFile: File) = {
-
+  def parseTestCases(reftestXmlFile: File): Seq[TestCase] = {
     val refTestXml = XmlUtils.loadXmlFromFile(reftestXmlFile)
     val rows = refTestXml \\ "tbody"
 
-    val testCases = rows.flatMap { row =>
+    rows.flatMap { row =>
       val trs = row \ "tr"
       val tdNodes = trs.head \ "td"
       val td2 = tdNodes(2)
@@ -46,6 +45,10 @@ class CssReftestXmlParser {
         Some(TestCase(testTitle, testHref, refrenceValue, refrenceHref, flagTitle, flags))
       }
     }
+  }
+
+  def parse(reftestXmlFile: File) = {
+    val testCases = parseTestCases(reftestXmlFile)
 
     println("Supported test cases: " + testCases.length)
 

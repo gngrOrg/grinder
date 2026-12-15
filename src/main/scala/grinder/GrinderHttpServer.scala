@@ -212,16 +212,16 @@ object GrinderHttpServer {
   )
 
   private val MimeTypesByExt: Map[String, String] = Map(
-    ".xht" -> "application/xhtml+xml; charset=utf-8",
-    ".xhtml" -> "application/xhtml+xml; charset=utf-8",
-    ".html" -> "text/html; charset=utf-8",
-    ".htm" -> "text/html; charset=utf-8",
-    ".css" -> "text/css; charset=utf-8",
-    ".js" -> "application/javascript; charset=utf-8",
-    ".mjs" -> "application/javascript; charset=utf-8",
-    ".json" -> "application/json; charset=utf-8",
-    ".xml" -> "application/xml; charset=utf-8",
-    ".txt" -> "text/plain; charset=utf-8",
+    ".xht" -> "application/xhtml+xml",
+    ".xhtml" -> "application/xhtml+xml",
+    ".html" -> "text/html",
+    ".htm" -> "text/html",
+    ".css" -> "text/css",
+    ".js" -> "application/javascript",
+    ".mjs" -> "application/javascript",
+    ".json" -> "application/json",
+    ".xml" -> "application/xml",
+    ".txt" -> "text/plain",
     ".png" -> "image/png",
     ".gif" -> "image/gif",
     ".jpg" -> "image/jpeg",
@@ -234,6 +234,68 @@ object GrinderHttpServer {
     ".ttf" -> "font/ttf",
     ".otf" -> "font/otf"
   )
+
+  private val DisallowedSidecarHeaders: Set[String] = Set(
+    "content-length",
+    "transfer-encoding",
+    "connection",
+    "keep-alive",
+    "upgrade",
+    "te",
+    "trailer"
+  )
+
+  private[grinder] def loadSidecarHeaders(rootReal: Path, fileReal: Path): Seq[(String, String)] = {
+    val fileNameLower = fileReal.getFileName.toString.toLowerCase(Locale.ROOT)
+    if (fileNameLower.endsWith(".headers")) {
+      Seq.empty
+    } else {
+      val dirsBottomUp = scala.collection.mutable.ArrayBuffer.empty[Path]
+      var cur = fileReal.getParent
+      while (cur != null && cur.startsWith(rootReal)) {
+        dirsBottomUp += cur
+        cur = if (cur == rootReal) null else cur.getParent
+      }
+
+      val candidates = dirsBottomUp.reverse.map(_.resolve("__dir__.headers")).toVector :+
+        fileReal.resolveSibling(fileReal.getFileName.toString + ".headers")
+
+      val parsed = Vector.newBuilder[(String, String)]
+      candidates.foreach { sidecar =>
+        try {
+          if (Files.isRegularFile(sidecar)) {
+            val sidecarReal = sidecar.toRealPath()
+            if (sidecarReal.startsWith(rootReal)) {
+              val raw = new String(Files.readAllBytes(sidecarReal), StandardCharsets.ISO_8859_1)
+              raw.split("\r?\n").foreach { line =>
+                val trimmed = line.trim
+                if (trimmed.nonEmpty) {
+                  val colonIdx = trimmed.indexOf(':')
+                  if (colonIdx > 0) {
+                    val name = trimmed.substring(0, colonIdx).trim
+                    val value = trimmed.substring(colonIdx + 1).trim
+                    val isSafe =
+                      name.nonEmpty &&
+                      !name.contains('\r') &&
+                      !name.contains('\n') &&
+                      !value.contains('\r') &&
+                      !value.contains('\n') &&
+                      !DisallowedSidecarHeaders.contains(name.toLowerCase(Locale.ROOT))
+                    if (isSafe) {
+                      parsed += (name -> value)
+                    }
+                  }
+                }
+              }
+            }
+          }
+        } catch {
+          case NonFatal(_) =>
+        }
+      }
+      parsed.result()
+    }
+  }
 
   private[grinder] def contentTypeForPath(path: Path): String = {
     val fileName = path.getFileName.toString.toLowerCase(Locale.ROOT)
@@ -826,7 +888,8 @@ class GrinderHttpServer(val config: ServeConfig) {
                     sendJsonError(exchange, 403, "Forbidden path", isHead)
                   } else {
                     val mime = contentTypeForPath(fileReal)
-                    sendFile(exchange, fileReal, mime, isHead)
+                    val extraHeaders = loadSidecarHeaders(rootReal, fileReal)
+                    sendFile(exchange, fileReal, mime, extraHeaders, isHead)
                   }
                 }
               }
@@ -917,11 +980,19 @@ class GrinderHttpServer(val config: ServeConfig) {
     exchange: HttpExchange,
     file: Path,
     contentType: String,
+    extraHeaders: Seq[(String, String)],
     isHead: Boolean
   ): Unit = {
     val size = Files.size(file)
     val headers = exchange.getResponseHeaders
     headers.set("Content-Type", contentType)
+    extraHeaders.foreach { case (name, value) =>
+      if (name.equalsIgnoreCase("content-type")) {
+        headers.set("Content-Type", value)
+      } else {
+        headers.add(name, value)
+      }
+    }
     if (isHead) {
       headers.set("Content-Length", size.toString)
       exchange.sendResponseHeaders(200, -1L)

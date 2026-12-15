@@ -10,6 +10,7 @@ import java.nio.file.attribute.FileTime
 import org.scalatest.funspec.AnyFunSpec
 import org.scalatest.matchers.should.Matchers
 import scala.collection.mutable.ArrayBuffer
+import scala.jdk.CollectionConverters._
 
 class GrinderHttpServerTest extends AnyFunSpec with Matchers {
 
@@ -645,15 +646,15 @@ class GrinderHttpServerTest extends AnyFunSpec with Matchers {
 
         withServer(ServeConfig(port = 0, suiteDir = suiteDir, reportDir = reportDir)) { (server, client) =>
           val expectedTypes = Seq(
-            "/suites/css21/test.xht" -> "application/xhtml+xml; charset=utf-8",
-            "/suites/css21/reference/page.html" -> "text/html; charset=utf-8",
-            "/suites/css21/style.css" -> "text/css; charset=utf-8",
-            "/suites/css21/script.js" -> "application/javascript; charset=utf-8",
+            "/suites/css21/test.xht" -> "application/xhtml+xml",
+            "/suites/css21/reference/page.html" -> "text/html",
+            "/suites/css21/style.css" -> "text/css",
+            "/suites/css21/script.js" -> "application/javascript",
             "/suites/css21/img.png" -> "image/png",
             "/suites/css21/icon.svg" -> "image/svg+xml",
             "/suites/css21/font.woff2" -> "font/woff2",
-            "/reports/20261214-120000/report.html" -> "text/html; charset=utf-8",
-            "/reports/20261214-120000/results.json" -> "application/json; charset=utf-8"
+            "/reports/20261214-120000/report.html" -> "text/html",
+            "/reports/20261214-120000/results.json" -> "application/json"
           )
 
           expectedTypes.foreach { case (path, expectedMime) =>
@@ -664,7 +665,7 @@ class GrinderHttpServerTest extends AnyFunSpec with Matchers {
 
           val headResp = httpHead(client, s"${server.baseUrl}/suites/css21/test.xht")
           headResp.statusCode() should be(200)
-          headResp.headers().firstValue("Content-Type").orElse("") should be("application/xhtml+xml; charset=utf-8")
+          headResp.headers().firstValue("Content-Type").orElse("") should be("application/xhtml+xml")
           headResp.headers().firstValue("Content-Length").orElse("") should be(xhtBytes.length.toString)
           headResp.body().length should be(0)
         }
@@ -676,7 +677,74 @@ class GrinderHttpServerTest extends AnyFunSpec with Matchers {
         withServer(ServeConfig(port = 0, suiteDir = flatSuiteDir, reportDir = reportDir)) { (server, client) =>
           val resp = httpGet(client, s"${server.baseUrl}/suites/css21/flat.xht")
           resp.statusCode() should be(200)
-          resp.headers().firstValue("Content-Type").orElse("") should be("application/xhtml+xml; charset=utf-8")
+          resp.headers().firstValue("Content-Type").orElse("") should be("application/xhtml+xml")
+        }
+      } finally {
+        better.files.File(tempDir).delete()
+      }
+    }
+
+    it("should honor sidecar .headers and __dir__.headers while filtering framing headers and outside symlinks") {
+      val tempDir = Files.createTempDirectory("grinder-http-sidecar-headers-test")
+      try {
+        val suiteDir = tempDir.resolve("suite")
+        val xhtmlDir = suiteDir.resolve("xhtml1")
+        val subDir = xhtmlDir.resolve("support")
+        val reportDir = tempDir.resolve("reports")
+        val outsideHeaders = tempDir.resolve("outside.headers")
+        Files.createDirectories(subDir)
+        Files.createDirectories(reportDir)
+
+        Files.writeString(outsideHeaders, "X-Leaked: secret\r\nContent-Type: text/plain\r\n", StandardCharsets.UTF_8)
+
+        val cssBytes = "body { color: green; }".getBytes(StandardCharsets.UTF_8)
+        Files.writeString(xhtmlDir.resolve("__dir__.headers"), "X-Dir-Scope: root\r\nContent-Language: en\r\n", StandardCharsets.UTF_8)
+        Files.writeString(subDir.resolve("__dir__.headers"), "X-Sub-Scope: support\r\nContent-Type: text/css; charset=utf-8\r\n", StandardCharsets.UTF_8)
+
+        Files.write(subDir.resolve("inherited.css"), cssBytes)
+        Files.write(subDir.resolve("at-charset.css"), cssBytes)
+        Files.writeString(
+          subDir.resolve("at-charset.css.headers"),
+          """Content-Type: text/css; charset=iso-8859-15
+            |Link: <helper.css>; rel=stylesheet
+            |Link: <other.css>; rel=preload
+            |Content-Length: 9999
+            |Connection: close
+            |Transfer-Encoding: chunked
+            |""".stripMargin,
+          StandardCharsets.UTF_8
+        )
+
+        Files.writeString(xhtmlDir.resolve("plain.txt"), "hello", StandardCharsets.UTF_8)
+        Files.createSymbolicLink(xhtmlDir.resolve("plain.txt.headers"), outsideHeaders)
+
+        withServer(ServeConfig(port = 0, suiteDir = suiteDir, reportDir = reportDir)) { (server, client) =>
+          // Directory-level __dir__.headers inheritance
+          val inheritedResp = httpGet(client, s"${server.baseUrl}/suites/css21/support/inherited.css")
+          inheritedResp.statusCode() should be(200)
+          inheritedResp.headers().firstValue("Content-Type").orElse("") should be("text/css; charset=utf-8")
+          inheritedResp.headers().firstValue("X-Dir-Scope").orElse("") should be("root")
+          inheritedResp.headers().firstValue("X-Sub-Scope").orElse("") should be("support")
+          inheritedResp.headers().firstValue("Content-Language").orElse("") should be("en")
+
+          // Per-file .headers overrides Content-Type, adds multi-value Link, and ignores framing headers
+          Seq(
+            httpGet(client, s"${server.baseUrl}/suites/css21/support/at-charset.css"),
+            httpHead(client, s"${server.baseUrl}/suites/css21/support/at-charset.css")
+          ).foreach { resp =>
+            resp.statusCode() should be(200)
+            resp.headers().firstValue("Content-Type").orElse("") should be("text/css; charset=iso-8859-15")
+            resp.headers().firstValue("Content-Length").orElse("") should be(cssBytes.length.toString)
+            resp.headers().allValues("Link").asScala should be(Seq("<helper.css>; rel=stylesheet", "<other.css>; rel=preload"))
+            resp.headers().firstValue("X-Dir-Scope").orElse("") should be("root")
+            resp.headers().firstValue("Transfer-Encoding").isPresent should be(false)
+          }
+
+          // Symlinked sidecar pointing outside static root must be ignored
+          val plainResp = httpGet(client, s"${server.baseUrl}/suites/css21/plain.txt")
+          plainResp.statusCode() should be(200)
+          plainResp.headers().firstValue("Content-Type").orElse("") should be("text/plain")
+          plainResp.headers().firstValue("X-Leaked").isPresent should be(false)
         }
       } finally {
         better.files.File(tempDir).delete()

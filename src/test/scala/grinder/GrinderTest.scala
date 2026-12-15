@@ -543,7 +543,7 @@ class GrinderTest extends AnyFunSpec with Matchers {
         val reportChangesContent = new String(java.nio.file.Files.readAllBytes(reportChangesHtml), "UTF-8")
         reportChangesContent should include("Grinder reports")
         reportChangesContent should include("""name="path1" value="." """)
-        reportChangesContent should include("""name="path2" value="/changeTests/"""")
+        reportChangesContent should include("""name="path2" value="/files/changeTests/"""")
       } finally {
         // Cleanup test directory
         better.files.File(tempBase).delete()
@@ -566,6 +566,8 @@ class GrinderTest extends AnyFunSpec with Matchers {
       rootReport should be(resourceReport)
 
       val content = new String(rootReport, "UTF-8")
+      content should include("/files/nightly-unstable/xhtml1/")
+      content should include("""name="path2" value="/files/grinderBaselines/gngr/"""")
       content should include("""querySelectorAll("test")""")
       content should include("new Map()")
       content should include("document.createDocumentFragment()")
@@ -580,8 +582,8 @@ class GrinderTest extends AnyFunSpec with Matchers {
       rootReportChanges should be(resourceReportChanges)
 
       val content = new String(rootReportChanges, "UTF-8")
-      content should include("""name="path2" value="/changeTests/"""")
-      content should include("/changeTests/tests/")
+      content should include("""name="path2" value="/files/changeTests/"""")
+      content should include("/files/changeTests/tests/")
       content should include("baseline")
       content should include("document.createDocumentFragment()")
     }
@@ -2255,9 +2257,11 @@ class GrinderTest extends AnyFunSpec with Matchers {
         val sawParallel = new java.util.concurrent.atomic.AtomicBoolean(false)
         val refFetchCount = new AtomicInteger(0)
         val screenshotThreads = Collections.newSetFromMap(new ConcurrentHashMap[String, java.lang.Boolean]())
+        val navigatedUrls = Collections.newSetFromMap(new ConcurrentHashMap[String, java.lang.Boolean]())
 
         val (session, openedCount, closedIds, quitCount) = createStubSession(
           onNavigate = (_, url) => {
+            navigatedUrls.add(url)
             if (url.endsWith("/shared-ref.xht")) {
               refFetchCount.incrementAndGet()
               Thread.sleep(30)
@@ -2290,6 +2294,10 @@ class GrinderTest extends AnyFunSpec with Matchers {
         sawParallel.get() should be(true)
         refFetchCount.get() should be(1)
         screenshotThreads.asScala.size should be >= 2
+        navigatedUrls.asScala should be(
+          Set("t1.xht", "t2.xht", "t3.xht", "t4.xht", "shared-ref.xht")
+            .map(p => s"localhost:8000/files/nightly-unstable/xhtml1/$p")
+        )
 
         val results = ResultParser.getResults(grinder.reportRunPaths.runDir)
         results.length should be(4)
@@ -2605,9 +2613,11 @@ class GrinderTest extends AnyFunSpec with Matchers {
       withChangeTestEnv(tests) { (resDir, reportDir, _) =>
         val parallelLatch = new CountDownLatch(2)
         val sawParallel = new AtomicBoolean(false)
+        val navigatedUrls = Collections.newSetFromMap(new ConcurrentHashMap[String, java.lang.Boolean]())
 
         val (session, openedCount, closedIds, quitCount) = createStubSession(
-          onNavigate = (_, _) => {
+          onNavigate = (_, url) => {
+            navigatedUrls.add(url)
             parallelLatch.countDown()
             if (parallelLatch.await(3, TimeUnit.SECONDS)) {
               sawParallel.set(true)
@@ -2631,6 +2641,10 @@ class GrinderTest extends AnyFunSpec with Matchers {
         closedIds.asScala should be(Set("0", "1"))
         quitCount.get() should be(1)
         sawParallel.get() should be(true)
+        navigatedUrls.asScala should be(
+          Set("c1.html", "c2.html", "c3.html", "c4.html")
+            .map(p => s"localhost:8000/files/changeTests/tests/$p")
+        )
 
         val resultsFile = checker.reportRunPaths.runDir.resolve("results.json")
         val json = new JsonParser().parse(Files.readString(resultsFile)).getAsJsonObject

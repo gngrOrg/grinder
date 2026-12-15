@@ -72,7 +72,7 @@ object Grinder {
 
 class Grinder(args: Seq[String], options: Map[String, String]) {
   private val resourceDir: String = s"${grinder.Boot.UserDir}/nightly-unstable"
-  private val referenceDirectory = s"localhost:8000//nightly-unstable/xhtml1"
+  private val urlBase = "localhost:8000/files/nightly-unstable/xhtml1"
 
   val reportBaseDir: java.nio.file.Path = ReportConfig.resolveReportBaseDir(options)
   lazy val reportRunPaths: ReportPaths = ReportConfig.createRunPaths(reportBaseDir)
@@ -454,7 +454,7 @@ class Grinder(args: Seq[String], options: Map[String, String]) {
 
   private def navAndSnap(window: BrowserWindow, cache: ScreenshotFetchCache, path: String): Option[Array[Byte]] = {
     cache.getOrFetch(path) {
-      window.navigateTo(s"$referenceDirectory/$path")
+      window.navigateTo(s"$urlBase/$path")
       window.screenshot()
     }
   }

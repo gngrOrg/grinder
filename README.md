@@ -61,7 +61,7 @@ sbt "run checkChange <browser-name> [auth-key-for-gngr] [options]"
 
 where `browser-name` can be either `firefox` or `gngr`.
 
-This navigates to `.html` and `.xht` test pages under `changeTests/tests/` (served at `localhost:8000`) and compares their screenshots against reference screenshots in `changeTests/screenshot/`, writing `results.json` and `screenshots/` to the report directory.
+This navigates to `.html` and `.xht` test pages under `changeTests/tests/` (served at `localhost:8000/files/changeTests/tests/`) and compares their screenshots against reference screenshots in `changeTests/screenshot/`, writing `results.json` and `screenshots/` to the report directory.
 
 Options for `checkChange`:
    * `--key=<auth-key>`: Auth key for `gngr` (alternative to the positional key argument).

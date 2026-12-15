@@ -35,7 +35,7 @@ class ChangeChecker(args: Seq[String], options: Map[String, String]) {
         File(s"${grinder.Boot.UserDir}/changeTests/")
     }
   }
-  private val urlBase = s"localhost:8000//changeTests"
+  private val urlBase = "localhost:8000/files/changeTests"
 
   val reportBaseDir: java.nio.file.Path = ReportConfig.resolveReportBaseDir(options)
   lazy val reportRunPaths: ReportPaths = ReportConfig.createRunPaths(reportBaseDir)

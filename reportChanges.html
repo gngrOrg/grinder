@@ -202,7 +202,7 @@ async function getData(type, url, callback) {
     var label = i.type ? i.type : "screenshot";
     var caption = label + ": " + p + i.id;
     var safeCaption = escapeHtml(caption);
-    var safeHref = escapeHtml("/changeTests/tests/" + i.id);
+    var safeHref = escapeHtml("/files/changeTests/tests/" + i.id);
     return `<figure class="shot"><figcaption>${safeCaption}</figcaption><a target="_blank" title="${safeCaption}" href="${safeHref}"><img title="${safeCaption}" alt="${escapeHtml(label)}" src="${escapeHtml(primary)}" data-fallbacks="${escapeHtml(fallbacks)}" onerror="onImgError(this)" /></a></figure>`;
   }
 
@@ -251,7 +251,7 @@ async function getData(type, url, callback) {
 <h1>Grinder reports</h1>
 <form onsubmit="formSubmitted(this); return false;">
   <input type="text" name="path1" value="data/changeTests/" autofocus/>
-  <input type="text" name="path2" value="/changeTests/"/>
+  <input type="text" name="path2" value="/files/changeTests/"/>
   <input type="submit" />
 </form>
 </div>

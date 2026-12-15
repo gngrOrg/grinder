@@ -751,6 +751,166 @@ class GrinderHttpServerTest extends AnyFunSpec with Matchers {
       }
     }
 
+    it("should list all available routes in HTML on GET / and HEAD /") {
+      val tempDir = Files.createTempDirectory("grinder-http-routes-index-test")
+      try {
+        val suiteDir = tempDir.resolve("suite")
+        val reportDir = tempDir.resolve("reports")
+        Files.createDirectories(suiteDir)
+        Files.createDirectories(reportDir)
+
+        withServer(ServeConfig(port = 0, suiteDir = suiteDir, reportDir = reportDir, filesDir = tempDir)) { (server, client) =>
+          val resp = httpGet(client, s"${server.baseUrl}/")
+          resp.statusCode() should be(200)
+          resp.headers().firstValue("Content-Type").orElse("") should be("text/html; charset=utf-8")
+
+          val html = new String(resp.body(), StandardCharsets.UTF_8)
+          html should include("<!DOCTYPE html>")
+          html should include("Grinder HTTP Server")
+          html should include("""href="/api/suites"""")
+          html should include("""href="/api/manifest.json"""")
+          html should include("""href="/api/baselines"""")
+          html should include("""href="/files/"""")
+          html should include("/api/baselines/official/&lt;browser&gt;/results.json")
+          html should include("/api/baselines/&lt;runId&gt;/results.json")
+          html should include("/suites/css21/*")
+          html should include("/reports/*")
+
+          val headResp = httpHead(client, s"${server.baseUrl}/")
+          headResp.statusCode() should be(200)
+          headResp.headers().firstValue("Content-Type").orElse("") should be("text/html; charset=utf-8")
+          headResp.headers().firstValue("Content-Length").orElse("") should be(resp.body().length.toString)
+          headResp.body().length should be(0)
+        }
+      } finally {
+        better.files.File(tempDir).delete()
+      }
+    }
+
+    it("should list /files directories in HTML sorted ascending by modification time and serve files with sidecar headers") {
+      val tempDir = Files.createTempDirectory("grinder-http-files-route-test")
+      try {
+        val filesRoot = tempDir.resolve("pwd")
+        val middleDir = filesRoot.resolve("middle-dir")
+        val suiteDir = tempDir.resolve("suite")
+        val reportDir = tempDir.resolve("reports")
+        val outsideSecret = tempDir.resolve("secret.txt")
+        Files.createDirectories(middleDir)
+        Files.createDirectories(suiteDir)
+        Files.createDirectories(reportDir)
+
+        Files.writeString(outsideSecret, "outside-secret", StandardCharsets.UTF_8)
+
+        // Create files whose alphabetical order ("alpha", "middle-dir", "zebra") differs from mtime order:
+        // oldest: zebra.txt (T+10s), middle: middle-dir/ (T+20s), newest: alpha.html (T+30s)
+        val oldestFile = filesRoot.resolve("zebra.txt")
+        val newestFile = filesRoot.resolve("alpha.html")
+        Files.writeString(oldestFile, "oldest", StandardCharsets.UTF_8)
+        Files.writeString(newestFile, "<html>ok</html>", StandardCharsets.UTF_8)
+        Files.writeString(filesRoot.resolve("__dir__.headers"), "X-Pwd-Root: yes\r\n", StandardCharsets.UTF_8)
+
+        val cssBytes = "body { color: blue; }".getBytes(StandardCharsets.UTF_8)
+        val subOldest = middleDir.resolve("z-old.css")
+        val subNewest = middleDir.resolve("a-custom.css")
+        Files.write(subOldest, cssBytes)
+        Files.write(subNewest, cssBytes)
+        val subHeaders = middleDir.resolve("a-custom.css.headers")
+        Files.writeString(
+          subHeaders,
+          """Content-Type: text/css; charset=iso-8859-15
+            |Link: <a.css>; rel=stylesheet
+            |Link: <b.css>; rel=preload
+            |Content-Length: 9999
+            |Connection: close
+            |""".stripMargin,
+          StandardCharsets.UTF_8
+        )
+        Files.createSymbolicLink(filesRoot.resolve("outside-link.txt"), outsideSecret)
+
+        val baseMs = 1700000000000L
+        Files.setLastModifiedTime(filesRoot.resolve("__dir__.headers"), FileTime.fromMillis(baseMs + 5000L))
+        Files.setLastModifiedTime(oldestFile, FileTime.fromMillis(baseMs + 10000L))
+        Files.setLastModifiedTime(subOldest, FileTime.fromMillis(baseMs + 12000L))
+        Files.setLastModifiedTime(subNewest, FileTime.fromMillis(baseMs + 15000L))
+        Files.setLastModifiedTime(subHeaders, FileTime.fromMillis(baseMs + 18000L))
+        Files.setLastModifiedTime(middleDir, FileTime.fromMillis(baseMs + 20000L))
+        Files.setLastModifiedTime(newestFile, FileTime.fromMillis(baseMs + 30000L))
+
+        withServer(ServeConfig(port = 0, suiteDir = suiteDir, reportDir = reportDir, filesDir = filesRoot)) { (server, client) =>
+          // Directory listing on /files and /files/ sorted ascending by modification time
+          Seq(
+            httpGet(client, s"${server.baseUrl}/files"),
+            httpGet(client, s"${server.baseUrl}/files/")
+          ).foreach { dirResp =>
+            dirResp.statusCode() should be(200)
+            dirResp.headers().firstValue("Content-Type").orElse("") should be("text/html; charset=utf-8")
+            val body = new String(dirResp.body(), StandardCharsets.UTF_8)
+            body should include("<!DOCTYPE html>")
+            body should include("""href="/files/zebra.txt"""")
+            body should include("""href="/files/middle-dir/"""")
+            body should include("""href="/files/alpha.html"""")
+            body should not include "outside-link.txt"
+
+            val idxOldest = body.indexOf("""href="/files/zebra.txt"""")
+            val idxMiddle = body.indexOf("""href="/files/middle-dir/"""")
+            val idxNewest = body.indexOf("""href="/files/alpha.html"""")
+            idxOldest should be < idxMiddle
+            idxMiddle should be < idxNewest
+          }
+
+          val headDirResp = httpHead(client, s"${server.baseUrl}/files/")
+          headDirResp.statusCode() should be(200)
+          headDirResp.headers().firstValue("Content-Type").orElse("") should be("text/html; charset=utf-8")
+          headDirResp.body().length should be(0)
+
+          // Subdirectory listing with parent ../ link and ascending mtime order
+          Seq(
+            httpGet(client, s"${server.baseUrl}/files/middle-dir"),
+            httpGet(client, s"${server.baseUrl}/files/middle-dir/")
+          ).foreach { subResp =>
+            subResp.statusCode() should be(200)
+            subResp.headers().firstValue("Content-Type").orElse("") should be("text/html; charset=utf-8")
+            val subBody = new String(subResp.body(), StandardCharsets.UTF_8)
+            subBody should include("""href="/files/"><code>../</code></a>""")
+            subBody.indexOf("""href="/files/middle-dir/z-old.css"""") should be <
+              subBody.indexOf("""href="/files/middle-dir/a-custom.css"""")
+          }
+
+          // Regular files served with bare default MIME types and sidecar headers
+          val htmlResp = httpGet(client, s"${server.baseUrl}/files/alpha.html")
+          htmlResp.statusCode() should be(200)
+          htmlResp.headers().firstValue("Content-Type").orElse("") should be("text/html")
+          htmlResp.headers().firstValue("X-Pwd-Root").orElse("") should be("yes")
+          new String(htmlResp.body(), StandardCharsets.UTF_8) should be("<html>ok</html>")
+
+          val cssResp = httpGet(client, s"${server.baseUrl}/files/middle-dir/z-old.css")
+          cssResp.statusCode() should be(200)
+          cssResp.headers().firstValue("Content-Type").orElse("") should be("text/css")
+          cssResp.headers().firstValue("X-Pwd-Root").orElse("") should be("yes")
+
+          Seq(
+            httpGet(client, s"${server.baseUrl}/files/middle-dir/a-custom.css"),
+            httpHead(client, s"${server.baseUrl}/files/middle-dir/a-custom.css")
+          ).foreach { resp =>
+            resp.statusCode() should be(200)
+            resp.headers().firstValue("Content-Type").orElse("") should be("text/css; charset=iso-8859-15")
+            resp.headers().firstValue("Content-Length").orElse("") should be(cssBytes.length.toString)
+            resp.headers().allValues("Link").asScala should be(Seq("<a.css>; rel=stylesheet", "<b.css>; rel=preload"))
+            resp.headers().firstValue("X-Pwd-Root").orElse("") should be("yes")
+          }
+
+          // Security & non-listing routes remain strict
+          httpGet(client, s"${server.baseUrl}/files/outside-link.txt").statusCode() should be(403)
+          httpGet(client, s"${server.baseUrl}/files/%2e%2e/").statusCode() should be(403)
+          httpGet(client, s"${server.baseUrl}/files/missing.txt").statusCode() should be(404)
+          httpGet(client, s"${server.baseUrl}/suites/css21/").statusCode() should be(404)
+          httpGet(client, s"${server.baseUrl}/reports/").statusCode() should be(404)
+        }
+      } finally {
+        better.files.File(tempDir).delete()
+      }
+    }
+
     it("should reject non-GET/HEAD methods, reject path traversal and outside symlinks, and reuse HTTP/1.1 keep-alive sockets") {
       val tempDir = Files.createTempDirectory("grinder-http-security-test")
       try {
@@ -866,6 +1026,7 @@ class GrinderHttpServerTest extends AnyFunSpec with Matchers {
 
         val defaultCfg = ServeConfig.fromOptions(Map.empty)
         defaultCfg.baselineDir should be(java.nio.file.Paths.get(Boot.UserDir, "grinderBaselines").toAbsolutePath.normalize())
+        defaultCfg.filesDir should be(java.nio.file.Paths.get(Boot.UserDir).toAbsolutePath.normalize())
 
         intercept[InvalidConfigurationException] {
           ServeConfig.fromOptions(Map("baselineDir" -> "   "))

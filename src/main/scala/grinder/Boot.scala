@@ -243,6 +243,7 @@ object Boot {
       println(s"  Suite static root : ${config.resolvedSuiteStaticRoot}")
       println(s"  Report directory  : ${config.reportDir}")
       println(s"  Baseline directory: ${config.baselineDir}")
+      println(s"  Files root        : ${config.filesDir}")
       println(s"  Manifest source   : $manifestDesc")
       println("Press Ctrl+C to stop.")
 

@@ -3,7 +3,7 @@ package grinder
 import com.google.gson.{GsonBuilder, JsonArray, JsonNull, JsonObject, JsonParser, JsonPrimitive}
 import com.sun.net.httpserver.{HttpExchange, HttpHandler, HttpServer}
 import java.io.IOException
-import java.net.{InetSocketAddress, URLDecoder}
+import java.net.{InetSocketAddress, URLDecoder, URLEncoder}
 import java.nio.charset.StandardCharsets
 import java.nio.file.{Files, Path, Paths}
 import java.time.{Instant, LocalDateTime, ZoneOffset}
@@ -27,6 +27,7 @@ case class ServeConfig(
   suiteDir: Path = Paths.get(Boot.UserDir, "nightly-unstable").normalize(),
   reportDir: Path = Paths.get(Boot.UserDir, ReportConfig.DefaultDirName).normalize(),
   baselineDir: Path = Paths.get(Boot.UserDir, ServeConfig.DefaultBaselineDirName).normalize(),
+  filesDir: Path = Paths.get(Boot.UserDir).toAbsolutePath.normalize(),
   testCasesFile: Option[Path] = None,
   threads: Int = ServeConfig.DefaultThreads
 ) {
@@ -158,12 +159,15 @@ object ServeConfig {
         }
     }
 
+    val filesDir = Paths.get(Boot.UserDir).toAbsolutePath.normalize()
+
     ServeConfig(
       host = host,
       port = port,
       suiteDir = suiteDir,
       reportDir = reportDir,
       baselineDir = baselineDir,
+      filesDir = filesDir,
       testCasesFile = testCasesFile,
       threads = threads
     )
@@ -175,7 +179,53 @@ object GrinderHttpServer {
   val SuiteNameCss21: String = "CSS 2.1 / CSS Reftests"
 
   private val JsonContentType = "application/json; charset=utf-8"
+  private val HtmlContentType = "text/html; charset=utf-8"
   private val RunIdTimestampRegex = """^(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})(?:_\d+)?$""".r
+
+  val AvailableRoutes: Seq[(String, String)] = Seq(
+    "/" -> "List all available routes",
+    "/api/suites" -> "List available test suites",
+    "/api/suites/css21/manifest.json" -> "CSS 2.1 reftest manifest and CI parity settings",
+    "/api/manifest.json" -> "Alias for /api/suites/css21/manifest.json",
+    "/api/baselines" -> "List official and archived baselines (optional ?browser=<name>)",
+    "/api/baselines/official/<browser>/results.json" -> "Checked-in official baseline for <browser>",
+    "/api/baselines/official/results.json" -> "Official baseline alias (optional ?browser=<name>)",
+    "/api/baselines/latest/results.json" -> "Latest archived baseline (optional ?browser=<name>)",
+    "/api/baselines/<runId>/results.json" -> "Archived baseline for <runId>",
+    "/suites/css21/*" -> "Static CSS 2.1 suite files",
+    "/reports/*" -> "Static files from the report directory",
+    "/files/" -> "Browse and serve static files from the server working directory"
+  )
+
+  private final case class DirectoryEntry(
+    name: String,
+    isDirectory: Boolean,
+    lastModifiedMs: Long,
+    size: Long
+  )
+
+  private def escapeHtml(s: String): String = {
+    val sb = new StringBuilder(s.length)
+    var i = 0
+    while (i < s.length) {
+      s.charAt(i) match {
+        case '&'  => sb.append("&amp;")
+        case '<'  => sb.append("&lt;")
+        case '>'  => sb.append("&gt;")
+        case '"'  => sb.append("&quot;")
+        case '\'' => sb.append("&#39;")
+        case c    => sb.append(c)
+      }
+      i += 1
+    }
+    sb.toString()
+  }
+
+  private def encodePathSegments(segments: Seq[String]): String = {
+    segments.map { seg =>
+      URLEncoder.encode(seg, StandardCharsets.UTF_8.name()).replace("+", "%20")
+    }.mkString("/")
+  }
 
   private final case class ManifestCacheKey(path: Path, lastModifiedMs: Long, fileSize: Long)
   private final case class CachedManifest(key: ManifestCacheKey, bytes: Array[Byte])
@@ -440,7 +490,9 @@ class GrinderHttpServer(val config: ServeConfig) {
   }
 
   private def dispatch(exchange: HttpExchange, rawPath: String, isHead: Boolean): Unit = {
-    if (rawPath == "/api/suites") {
+    if (rawPath == "/") {
+      handleIndex(exchange, isHead)
+    } else if (rawPath == "/api/suites") {
       handleSuites(exchange, isHead)
     } else if (rawPath == "/api/manifest.json") {
       handleManifest(exchange, SuiteIdCss21, isHead)
@@ -467,9 +519,57 @@ class GrinderHttpServer(val config: ServeConfig) {
     } else if (rawPath.startsWith("/reports/")) {
       val rel = rawPath.stripPrefix("/reports/")
       handleStaticFile(exchange, config.reportDir, rel, isHead)
+    } else if (rawPath == "/files") {
+      handleStaticFile(exchange, config.filesDir, "", isHead, allowDirectoryListing = true, mountPrefix = "/files")
+    } else if (rawPath.startsWith("/files/")) {
+      val rel = rawPath.stripPrefix("/files/")
+      handleStaticFile(exchange, config.filesDir, rel, isHead, allowDirectoryListing = true, mountPrefix = "/files")
     } else {
       sendJsonError(exchange, 404, s"Not found: $rawPath", isHead)
     }
+  }
+
+  private def handleIndex(exchange: HttpExchange, isHead: Boolean): Unit = {
+    val rows = AvailableRoutes.map { case (path, description) =>
+      val escapedPath = escapeHtml(path)
+      val pathCell = if (path.contains('<') || path.contains('*')) {
+        s"<code>$escapedPath</code>"
+      } else {
+        s"""<a href="$escapedPath"><code>$escapedPath</code></a>"""
+      }
+      s"""<tr><td><code>GET, HEAD</code></td><td>$pathCell</td><td>${escapeHtml(description)}</td></tr>"""
+    }.mkString("\n      ")
+
+    val html =
+      s"""<!DOCTYPE html>
+         |<html lang="en">
+         |<head>
+         |  <meta charset="utf-8" />
+         |  <title>Grinder HTTP Server</title>
+         |  <style>
+         |    body { font-family: system-ui, -apple-system, sans-serif; margin: 2rem; line-height: 1.5; }
+         |    table { border-collapse: collapse; width: 100%; max-width: 960px; }
+         |    th, td { border: 1px solid #d0d7de; padding: 0.5rem 0.75rem; text-align: left; }
+         |    th { background: #f6f8fa; }
+         |    code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+         |  </style>
+         |</head>
+         |<body>
+         |  <h1>Grinder HTTP Server</h1>
+         |  <table>
+         |    <thead>
+         |      <tr><th>Methods</th><th>Route</th><th>Description</th></tr>
+         |    </thead>
+         |    <tbody>
+         |      $rows
+         |    </tbody>
+         |  </table>
+         |</body>
+         |</html>
+         |""".stripMargin
+
+    val bytes = html.getBytes(StandardCharsets.UTF_8)
+    sendBytes(exchange, 200, HtmlContentType, bytes, isHead)
   }
 
   private def handleSuites(exchange: HttpExchange, isHead: Boolean): Unit = {
@@ -856,7 +956,9 @@ class GrinderHttpServer(val config: ServeConfig) {
     exchange: HttpExchange,
     rootDir: Path,
     rawRelPath: String,
-    isHead: Boolean
+    isHead: Boolean,
+    allowDirectoryListing: Boolean = false,
+    mountPrefix: String = ""
   ): Unit = {
     if (isUnsafeRawSegment(rawRelPath)) {
       sendJsonError(exchange, 403, "Forbidden path", isHead)
@@ -869,34 +971,154 @@ class GrinderHttpServer(val config: ServeConfig) {
             sendJsonError(exchange, 403, "Forbidden path", isHead)
           } else {
             val cleanRel = decoded.dropWhile(_ == '/')
+            val rootNorm = rootDir.toAbsolutePath.normalize()
             if (cleanRel.isEmpty) {
-              sendJsonError(exchange, 404, "Not found", isHead)
-            } else {
-              val rootNorm = rootDir.toAbsolutePath.normalize()
-              if (!Files.isDirectory(rootNorm)) {
+              if (!allowDirectoryListing) {
+                sendJsonError(exchange, 404, "Not found", isHead)
+              } else if (!Files.isDirectory(rootNorm)) {
                 sendJsonError(exchange, 404, "Static root directory not found", isHead)
               } else {
-                val resolved = rootNorm.resolve(cleanRel).normalize()
-                if (!resolved.startsWith(rootNorm)) {
+                val rootReal = rootNorm.toRealPath()
+                sendDirectoryIndex(exchange, rootReal, rootReal, Seq.empty, mountPrefix, isHead)
+              }
+            } else if (!Files.isDirectory(rootNorm)) {
+              sendJsonError(exchange, 404, "Static root directory not found", isHead)
+            } else {
+              val resolved = rootNorm.resolve(cleanRel).normalize()
+              if (!resolved.startsWith(rootNorm)) {
+                sendJsonError(exchange, 403, "Forbidden path", isHead)
+              } else if (!Files.exists(resolved)) {
+                sendJsonError(exchange, 404, s"File not found: $cleanRel", isHead)
+              } else {
+                val rootReal = rootNorm.toRealPath()
+                val targetReal = resolved.toRealPath()
+                if (!targetReal.startsWith(rootReal)) {
                   sendJsonError(exchange, 403, "Forbidden path", isHead)
-                } else if (resolved == rootNorm || !Files.exists(resolved) || !Files.isRegularFile(resolved)) {
-                  sendJsonError(exchange, 404, s"File not found: $cleanRel", isHead)
-                } else {
-                  val rootReal = rootNorm.toRealPath()
-                  val fileReal = resolved.toRealPath()
-                  if (!fileReal.startsWith(rootReal)) {
-                    sendJsonError(exchange, 403, "Forbidden path", isHead)
+                } else if (Files.isDirectory(targetReal)) {
+                  if (!allowDirectoryListing) {
+                    sendJsonError(exchange, 404, s"File not found: $cleanRel", isHead)
                   } else {
-                    val mime = contentTypeForPath(fileReal)
-                    val extraHeaders = loadSidecarHeaders(rootReal, fileReal)
-                    sendFile(exchange, fileReal, mime, extraHeaders, isHead)
+                    val relSegments = if (resolved == rootNorm) {
+                      Seq.empty
+                    } else {
+                      val relPath = rootNorm.relativize(resolved)
+                      (0 until relPath.getNameCount).map(i => relPath.getName(i).toString)
+                    }
+                    sendDirectoryIndex(exchange, rootReal, targetReal, relSegments, mountPrefix, isHead)
                   }
+                } else if (Files.isRegularFile(targetReal)) {
+                  val mime = contentTypeForPath(targetReal)
+                  val extraHeaders = loadSidecarHeaders(rootReal, targetReal)
+                  sendFile(exchange, targetReal, mime, extraHeaders, isHead)
+                } else {
+                  sendJsonError(exchange, 404, s"File not found: $cleanRel", isHead)
                 }
               }
             }
           }
       }
     }
+  }
+
+  private def sendDirectoryIndex(
+    exchange: HttpExchange,
+    rootReal: Path,
+    dirReal: Path,
+    relSegments: Seq[String],
+    mountPrefix: String,
+    isHead: Boolean
+  ): Unit = {
+    val entries = Vector.newBuilder[DirectoryEntry]
+    val stream = Files.list(dirReal)
+    try {
+      stream.iterator().asScala.foreach { child =>
+        try {
+          if (Files.exists(child)) {
+            val childReal = child.toRealPath()
+            if (childReal.startsWith(rootReal)) {
+              val isDir = Files.isDirectory(childReal)
+              val lastModifiedMs = Files.getLastModifiedTime(childReal).toMillis
+              val size = if (isDir) -1L else Files.size(childReal)
+              entries += DirectoryEntry(
+                name = child.getFileName.toString,
+                isDirectory = isDir,
+                lastModifiedMs = lastModifiedMs,
+                size = size
+              )
+            }
+          }
+        } catch {
+          case NonFatal(_) =>
+        }
+      }
+    } finally {
+      stream.close()
+    }
+
+    val sortedEntries = entries.result().sortBy(e => (e.lastModifiedMs, e.name))
+
+    val currentPath = if (relSegments.isEmpty) {
+      s"$mountPrefix/"
+    } else {
+      s"$mountPrefix/${relSegments.mkString("/")}/"
+    }
+
+    val parentRow = if (relSegments.nonEmpty) {
+      val parentHref = if (relSegments.size == 1) {
+        s"$mountPrefix/"
+      } else {
+        s"$mountPrefix/${encodePathSegments(relSegments.init)}/"
+      }
+      s"""<tr><td><a href="${escapeHtml(parentHref)}"><code>../</code></a></td><td>-</td><td>-</td></tr>"""
+    } else {
+      ""
+    }
+
+    val entryRows = sortedEntries.map { entry =>
+      val suffix = if (entry.isDirectory) "/" else ""
+      val href = s"$mountPrefix/${encodePathSegments(relSegments :+ entry.name)}$suffix"
+      val displayName = escapeHtml(entry.name + suffix)
+      val modifiedIso = DateTimeFormatter.ISO_INSTANT.format(
+        Instant.ofEpochMilli(entry.lastModifiedMs).truncatedTo(ChronoUnit.SECONDS)
+      )
+      val sizeText = if (entry.isDirectory) "-" else s"${entry.size} B"
+      s"""<tr><td><a href="${escapeHtml(href)}"><code>$displayName</code></a></td><td>$modifiedIso</td><td>$sizeText</td></tr>"""
+    }
+
+    val allRows = (if (parentRow.nonEmpty) Seq(parentRow) else Seq.empty) ++ entryRows
+    val tbodyContent = allRows.mkString("\n      ")
+
+    val html =
+      s"""<!DOCTYPE html>
+         |<html lang="en">
+         |<head>
+         |  <meta charset="utf-8" />
+         |  <title>Index of ${escapeHtml(currentPath)}</title>
+         |  <style>
+         |    body { font-family: system-ui, -apple-system, sans-serif; margin: 2rem; line-height: 1.5; }
+         |    table { border-collapse: collapse; width: 100%; max-width: 960px; }
+         |    th, td { border: 1px solid #d0d7de; padding: 0.5rem 0.75rem; text-align: left; }
+         |    th { background: #f6f8fa; }
+         |    code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+         |  </style>
+         |</head>
+         |<body>
+         |  <h1>Index of ${escapeHtml(currentPath)}</h1>
+         |  <p><a href="/">Routes</a></p>
+         |  <table>
+         |    <thead>
+         |      <tr><th>Name</th><th>Modified (UTC)</th><th>Size</th></tr>
+         |    </thead>
+         |    <tbody>
+         |      $tbodyContent
+         |    </tbody>
+         |  </table>
+         |</body>
+         |</html>
+         |""".stripMargin
+
+    val bytes = html.getBytes(StandardCharsets.UTF_8)
+    sendBytes(exchange, 200, HtmlContentType, bytes, isHead)
   }
 
   private def decodeSegment(raw: String): Either[String, String] = {

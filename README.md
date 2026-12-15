@@ -132,9 +132,10 @@ sbt "run serve [--host=127.0.0.1] [--port=3010] [--suiteDir=nightly-unstable] [-
 ```
 
 Starts a read-only (`GET` / `HEAD`) HTTP/1.1 keep-alive server exposing:
+- `GET /` — HTML index listing all available routes.
 - `GET /api/suites` — Lists available test suites (`css21`).
 - `GET /api/suites/css21/manifest.json` (and `/api/manifest.json`) — Exports test definitions, `defaultViewport` (`800×800`), `dpi` (`96`), and `comparison` (`grinder-fuzzy`) settings.
 - `GET /api/baselines` (optional `?browser=<name>`) — Lists checked-in multi-browser `official` baselines from `grinderBaselines/<browser>/results.json` and archived runs from `grinder-report/`.
 - `GET /api/baselines/official/<browser>/results.json` (and `/api/baselines/official/results.json[?browser=<name>]`) — Serves checked-in official baseline results.
 - `GET /api/baselines/<runId|latest>/results.json` (optional `?browser=<name>` on `latest`) — Serves archived run results from `grinder-report/`.
-- `GET /suites/css21/*` and `GET /reports/*` — Serves static suite files (with accurate MIME types and sidecar `.headers` / `__dir__.headers` support) and report artifacts.
+- `GET /suites/css21/*`, `GET /reports/*`, and `GET /files` / `GET /files/*` — Serves static suite files, report artifacts, and browsable directory listings (sorted ascending by modification time) + static files from the server startup working directory (with bare default MIME types and sidecar `.headers` / `__dir__.headers` support).

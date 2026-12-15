@@ -21,7 +21,7 @@ class GrinderHttpServerTest extends AnyFunSpec with Matchers {
     try {
       fn(server, client)
     } finally {
-      server.stop(0)
+      try client.close() finally server.stop(0)
     }
   }
 
@@ -782,6 +782,32 @@ class GrinderHttpServerTest extends AnyFunSpec with Matchers {
           headResp.headers().firstValue("Content-Length").orElse("") should be(resp.body().length.toString)
           headResp.body().length should be(0)
         }
+      } finally {
+        better.files.File(tempDir).delete()
+      }
+    }
+
+    it("should stop HTTP-Dispatcher and leave no live non-daemon threads after server.stop") {
+      val tempDir = Files.createTempDirectory("grinder-http-stop-threads-test")
+      try {
+        val suiteDir = tempDir.resolve("suite")
+        val reportDir = tempDir.resolve("reports")
+        Files.createDirectories(suiteDir)
+        Files.createDirectories(reportDir)
+
+        val threadsBefore = Thread.getAllStackTraces().keySet().asScala.toSet
+        withServer(ServeConfig(port = 0, suiteDir = suiteDir, reportDir = reportDir, filesDir = tempDir)) { (server, client) =>
+          httpGet(client, s"${server.baseUrl}/api/suites").statusCode() should be(200)
+        }
+
+        val deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(2)
+        def remainingNonDaemon: Set[Thread] =
+          (Thread.getAllStackTraces().keySet().asScala.toSet -- threadsBefore).filter(t => t.isAlive && !t.isDaemon)
+
+        while (remainingNonDaemon.nonEmpty && System.nanoTime() < deadline) {
+          Thread.sleep(20)
+        }
+        remainingNonDaemon should be(empty)
       } finally {
         better.files.File(tempDir).delete()
       }
